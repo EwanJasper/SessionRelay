@@ -5,7 +5,13 @@
 [![CI](https://github.com/EwanJasper/SessionRelay/actions/workflows/ci.yml/badge.svg)](https://github.com/EwanJasper/SessionRelay/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@ewanjasper/sessionrelay)](https://www.npmjs.com/package/@ewanjasper/sessionrelay)
 [![downloads](https://img.shields.io/npm/dm/@ewanjasper/sessionrelay)](https://www.npmjs.com/package/@ewanjasper/sessionrelay)
-[![EwanJasper/SessionRelay MCP server](https://glama.ai/mcp/servers/EwanJasper/SessionRelay/badges/score.svg)](https://glama.ai/mcp/servers/EwanJasper/SessionRelay)
+[![MIT License](https://img.shields.io/badge/License-MIT-3B82F6)](LICENSE)
+[![EwanJasper/SessionRelay MCP server](https://glama.ai/mcp/servers/EwanJasper/SessionRelay/badges/score.svg)](https://glama.ai/mcp/servers/EwanJasper/SessionRelay)<br>
+[![Node.js ≥ 22](https://img.shields.io/badge/Node.js-%E2%89%A522-339933)](#quick-start)
+[![MCP · 16 tools](https://img.shields.io/badge/MCP-16_Tools-6C5CE7)](#how-it-works)
+[![Windows, macOS, Linux](https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-2D7DD2)](#quick-start)
+[![Semantic search (optional)](https://img.shields.io/badge/Semantic_Search-Optional-8B5CF6)](docs/design-semantic.md)
+[![Local-first](https://img.shields.io/badge/Local--First-Yes-0891B2)](#privacy-and-upgrades)
 
 **SessionRelay gives coding agents a shared, searchable history for each project.** Ask Codex why you chose SQLite in Claude Code and follow the answer back to the original message. Conversations stay in a local SQLite database that you can query from the terminal, a browser or an MCP client.
 

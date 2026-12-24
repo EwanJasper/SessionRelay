@@ -5,7 +5,13 @@
 [![CI](https://github.com/EwanJasper/SessionRelay/actions/workflows/ci.yml/badge.svg)](https://github.com/EwanJasper/SessionRelay/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/@ewanjasper/sessionrelay)](https://www.npmjs.com/package/@ewanjasper/sessionrelay)
 [![downloads](https://img.shields.io/npm/dm/@ewanjasper/sessionrelay)](https://www.npmjs.com/package/@ewanjasper/sessionrelay)
-[![EwanJasper/SessionRelay MCP server](https://glama.ai/mcp/servers/EwanJasper/SessionRelay/badges/score.svg)](https://glama.ai/mcp/servers/EwanJasper/SessionRelay)
+[![MIT License](https://img.shields.io/badge/License-MIT-3B82F6)](LICENSE)
+[![EwanJasper/SessionRelay MCP server](https://glama.ai/mcp/servers/EwanJasper/SessionRelay/badges/score.svg)](https://glama.ai/mcp/servers/EwanJasper/SessionRelay)<br>
+[![Node.js ≥ 22](https://img.shields.io/badge/Node.js-%E2%89%A522-339933)](#快速开始)
+[![MCP · 16 tools](https://img.shields.io/badge/MCP-16_Tools-6C5CE7)](#工作原理)
+[![Windows, macOS, Linux](https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-2D7DD2)](#快速开始)
+[![Semantic search (optional)](https://img.shields.io/badge/Semantic_Search-Optional-8B5CF6)](docs/design-semantic.md)
+[![Local-first](https://img.shields.io/badge/Local--First-Yes-0891B2)](#隐私与升级)
 
 **昨天在 Claude Code 里定下的数据库方案，今天换到 Codex，还能查到当时为什么这样选。** SessionRelay 把同一项目的编程对话保存在本地 SQLite 数据库里。你可以从终端、浏览器或 MCP 客户端检索历史，沿着会话编号回到原文。
 
