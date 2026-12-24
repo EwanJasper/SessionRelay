@@ -63,6 +63,13 @@ export interface CompactionInfo {
   summaryMessageId?: string;
 }
 
+/**
+ * [recall 1202] 会话在源端的类型（zcode: session.task_type；其它源没有则为空）。
+ * interactive = 人开的正式对话；fork / selection_side_chat = 父会话历史的整份副本；
+ * subagent_child = 父对话用 Agent 工具派出的子代理；workflow_child = 工作流子代理（施工日志）。
+ */
+export type SessionKind = 'interactive' | 'fork' | 'selection_side_chat' | 'subagent_child' | 'workflow_child';
+
 /** 发现的会话 */
 export interface DiscoveredSession {
   source: string;
@@ -76,6 +83,9 @@ export interface DiscoveredSession {
   /** [fork 0924] 会话来源提示：适配器识别出"非项目正主"的会话（如工作流子代理）时标注，
    *  入库时写入 origin 列，决策检索默认排除——防施工碎片淹没项目决策 */
   originHint?: 'workflow';
+  /** [recall 1202] 谱系：源端的父会话与类型。入库写 sessions.parent_session_id / session_kind，
+   *  检索时同一谱系的命中合成一条（docs/design-recall.md §3.2）。源端没有这些信息时不设。 */
+  lineage?: { parentSourceSessionId?: string | null; kind?: SessionKind };
 }
 
 /** 读取结果 */
@@ -88,4 +98,7 @@ export interface ReadResult {
   }>;
   badLines: number;
   cursor: unknown;
+  /** [recall 1202] 工具实际读写过的文件（zcode：part(type='tool').state.input.file_path）。
+   *  op=edit 改过 / read 只读过；seqNum=那次调用的消息序号（跳转到现场用）。入库写 session_files(kind='tool')。 */
+  toolFiles?: Array<{ path: string; op: 'edit' | 'read'; seqNum?: number }>;
 }

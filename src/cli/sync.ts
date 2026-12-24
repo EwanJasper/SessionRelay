@@ -21,6 +21,7 @@ export async function cmdSync(opts: { backfill?: string; json?: boolean }): Prom
       now: new Date(),
       idleMin: cfg.capture.idle_threshold_min,
       cooldownH: cfg.capture.cooldown_hours,
+      root,
     });
     if (opts.json) { console.log(JSON.stringify({ ...s, judge: j }, null, 2)); return; }
     console.log(`同步完成：发现 ${s.discovered} · 新会话 ${s.newSessions} · 新消息 ${s.newMessages} · resumed ${s.resumed}${s.blocked ? pc.yellow(` · 拦截 ${s.blocked}`) : ''}`);

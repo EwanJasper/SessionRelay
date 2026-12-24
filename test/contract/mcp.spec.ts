@@ -40,6 +40,14 @@ beforeAll(() => {
   insertSession(db, { id: 'sauth0000000000001', source: 'zcode', sourceSessionId: 'z2', projectId: PID, createdAt: daysAgo(5), topics: ['auth'], title: '认证讨论' });
   insertMessage(db, { sessionId: 'sauth0000000000001', role: 'assistant', content: '认证方案定为 JWT', seqNum: 1, createdAt: daysAgo(5) });
   db.prepare('UPDATE sessions SET last_event_at=? WHERE id=?').run(daysAgo(5), 'sauth0000000000001');
+  // [recall 1202] sinj：30 条系统注入消息（ZCode 把它们存成 user 角色）夹在两条真实提问之间
+  insertSession(db, { id: 'sinj0000000000001', source: 'zcode', sourceSessionId: 'z3', projectId: PID, createdAt: daysAgo(3), title: '注入消息样本' });
+  insertMessage(db, { sessionId: 'sinj0000000000001', role: 'user', content: '真实提问一', seqNum: 1, createdAt: daysAgo(3) });
+  for (let i = 2; i <= 31; i++) insertMessage(db, { sessionId: 'sinj0000000000001', role: 'user', content: `<total_tokens>{"total_tokens":${1000 + i}}</total_tokens>`, seqNum: i, createdAt: daysAgo(3) });
+  insertMessage(db, { sessionId: 'sinj0000000000001', role: 'user', content: '真实提问二', seqNum: 32, createdAt: daysAgo(3) });
+  for (let i = 33; i <= 60; i++) insertMessage(db, { sessionId: 'sinj0000000000001', role: 'assistant', content: `回答 ${i}`, seqNum: i, createdAt: daysAgo(3) });
+  db.prepare('UPDATE sessions SET last_event_at=? WHERE id=?').run(daysAgo(3), 'sinj0000000000001');
+  db.prepare('UPDATE sessions SET message_count = 60 WHERE id = ?').run('sinj0000000000001');
   confirmSession(db, 'snew000000000001', daysAgo(9));
   confirmSession(db, 'sauth0000000000001', daysAgo(4));
   // fixture 直插消息需手动维护 message_count（真实流程由 sync 维护）
@@ -156,6 +164,43 @@ describe('P3 · MCP 契约（stdio 真握手）', () => {
     expect(search.hits.map((h) => h.sessionId).sort()).toEqual(['snew000000000001', 'sold0000000000001']);
   });
 
+  it('[recall 1202] full 模式下调用参数仍然生效（此前被静默丢弃）；list_sessions 带谱系字段', async () => {
+    const list = (await call('list_sessions', { source: 'claude-code' })) as { count: number; sessions: Array<{ sessionId: string; source: string; kind?: string }> };
+    expect(list.count).toBe(1);
+    expect(list.sessions[0].source).toBe('claude-code');
+    expect(list.sessions[0].kind).toBeUndefined(); // 夹具没有谱系信息 → 不带该字段
+    const search = (await call('search_sessions', { query: '数据库', source: 'claude-code' })) as { count: number; escaped: boolean };
+    expect(search.count).toBe(1);
+    expect(search.escaped).toBe(true); // 环境预设仍是解除状态，只是调用参数不再被丢
+  });
+
+  it('[recall 1202] get_session_detail 默认跳过注入消息；include_injected 可看原件；20 条护栏不变', async () => {
+    const out = (await call('get_session_detail', { session_id: 'sinj', role: 'user' })) as {
+      messages: Array<{ seq: number; content: string }>; returned: number; truncated: boolean;
+    };
+    expect(out.messages.map((m) => m.seq)).toEqual([1, 32]); // 30 条 <total_tokens> 没占"用户提问"的名额
+    expect(out.messages.every((m) => !m.content.includes('total_tokens'))).toBe(true);
+    const raw = (await call('get_session_detail', { session_id: 'sinj', role: 'user', include_injected: true })) as { messages: Array<{ seq: number }>; returned: number };
+    expect(raw.returned).toBe(20); // 护栏按"返回条数"算
+    expect(raw.messages[1].seq).toBe(2);
+  });
+
+  it('详情覆盖序号 0、跳号和连续注入后的尾部', async () => {
+    const db = new Database(dbFile(PROJECT));
+    const id = 'sparse0000000001';
+    try {
+      insertSession(db, { id, source: 'zcode', sourceSessionId: 'zsparse', projectId: PID, createdAt: daysAgo(1) });
+      for (const seqNum of [0, 1, 937]) insertMessage(db, { sessionId: id, role: 'user', seqNum,
+        content: seqNum === 1 ? 'SessionStart hook additional context: test' : '正文' });
+      db.prepare('UPDATE sessions SET message_count=3 WHERE id=?').run(id);
+      const detail = await call('get_session_detail', { session_id: id }) as { messages: { seq: number }[] };
+      expect(detail.messages.map(m => m.seq)).toEqual([0, 937]);
+    } finally {
+      db.prepare('DELETE FROM sessions WHERE id=?').run(id);
+      db.close();
+    }
+  });
+
   it('get_session_detail：前缀解析 + 消息返回', async () => {
     const out = (await call('get_session_detail', { session_id: 'snew' })) as {
       found: boolean; messages: Array<{ seq: number; role: string }>; provenance: { sessionId: string };
@@ -232,5 +277,67 @@ describe('P3 · MCP 契约（stdio 真握手）', () => {
     const out = (await call('get_stats', {})) as { sessions: Record<string, number>; scope: { mode: string } | null };
     expect(out.sessions.total).toBeGreaterThanOrEqual(3); // 写域测试会新增笔记/导入副本
     expect(out.scope?.mode).toBe('full');
+  });
+
+  // [staleness 1209] 记忆过期：新笔记声明"我取代旧笔记"之后，旧笔记从各检索出口默认消失
+  it('[staleness 1209] save_note(supersedes)：旧笔记让位（search / list_sessions / get_decisions），include_superseded 可看并带 supersededBy', async () => {
+    const old = (await call('save_note', { title: '集成分支状态：已推送，未建 PR', content: '决定先不建 PR，等 devbranch 合完再说。' })) as { sessionId: string };
+    const neu = (await call('save_note', { title: '集成分支状态：已合并', content: '决定采用合并后的 devbranch 作为基线。', supersedes: old.sessionId })) as { ok: boolean; sessionId: string; superseded?: { sessionId: string } };
+    expect(neu.ok).toBe(true);
+    expect(neu.superseded?.sessionId).toBe(old.sessionId);
+
+    const hidden = (await call('search_sessions', { query: 'devbranch', limit: 50 })) as { hits: Array<{ sessionId: string }> };
+    expect(hidden.hits.some((h) => h.sessionId === old.sessionId)).toBe(false);
+    expect(hidden.hits.some((h) => h.sessionId === neu.sessionId)).toBe(true);
+    const shown = (await call('search_sessions', { query: 'devbranch', limit: 50, include_superseded: true })) as { hits: Array<{ sessionId: string; supersededBy?: { sessionId: string } }> };
+    expect(shown.hits.find((h) => h.sessionId === old.sessionId)?.supersededBy?.sessionId).toBe(neu.sessionId);
+
+    const list = (await call('list_sessions', { limit: 200 })) as { sessions: Array<{ sessionId: string }> };
+    expect(list.sessions.some((s) => s.sessionId === old.sessionId)).toBe(false);
+    const listAll = (await call('list_sessions', { limit: 200, include_superseded: true })) as { sessions: Array<{ sessionId: string; supersededBy?: unknown }> };
+    expect(listAll.sessions.find((s) => s.sessionId === old.sessionId)?.supersededBy).toBeTruthy();
+
+    const decs = (await call('get_decisions', { limit: 500 })) as { decisions: Array<{ provenance: { sessionId: string } }> };
+    expect(decs.decisions.some((d) => d.provenance.sessionId === old.sessionId)).toBe(false);
+
+    // 详情仍可直接取（顺着链接回看旧版本），但带着"已被谁取代"
+    const detail = (await call('get_session_detail', { session_id: old.sessionId })) as { found: boolean; supersededBy?: { sessionId: string }; hint?: string };
+    expect(detail.found).toBe(true);
+    expect(detail.supersededBy?.sessionId).toBe(neu.sessionId);
+    expect(detail.hint).toContain('取代');
+  });
+
+  it('[staleness 1209] supersedes 校验失败不落库并带回原因；被取代的笔记让位后未决问题与关联同样受约束', async () => {
+    const before = (await call('get_stats', {})) as { sessions: { total: number } };
+    const old = (await call('save_note', { title: '缓存选型待定', content: '缓存方案还没定，要不要下周再定？' })) as { sessionId: string };
+    const neu = (await call('save_note', { title: '缓存选型已定', content: '决定采用 Caffeine 作为本地缓存。', supersedes: old.sessionId })) as { sessionId: string };
+    // 只多出成功写入的两条
+    const after = (await call('get_stats', {})) as { sessions: { total: number } };
+    expect(after.sessions.total).toBe(before.sessions.total + 2);
+
+    // 只能取代笔记
+    const notNote = (await call('save_note', { title: '取代一个普通会话', content: '决定采用无效取代测试。', supersedes: 'snew' })) as { ok: boolean; reason?: string };
+    expect(notNote.ok).toBe(false);
+    expect(notNote.reason).toContain('笔记');
+    // 已被取代的笔记不能再被取代一次：原因里指出当前版本
+    const again = (await call('save_note', { title: '再取代一次', content: '决定采用重复取代测试。', supersedes: old.sessionId })) as { ok: boolean; reason?: string };
+    expect(again.ok).toBe(false);
+    expect(again.reason).toContain('已被「缓存选型已定」');
+    // 已被取代的会话也不能再去取代别人
+    const rej = (await call('link_sessions', { session_id: old.sessionId, linked_ids: ['sauth'], kind: 'supersedes' })) as { ok: boolean; linked: string[]; rejected: Array<{ id: string; reason: string }> };
+    expect(rej.ok).toBe(false);
+    expect(rej.linked).toEqual([]);
+    expect(rej.rejected[0].reason).toContain('自身已被取代');
+    const still = (await call('get_stats', {})) as { sessions: { total: number } };
+    expect(still.sessions.total).toBe(after.sessions.total);
+
+    // 未决问题：待定笔记的未决问题在列；被取代后，即使不限时间（max_age_days: 0）也不再出现
+    const pending = (await call('save_note', { title: '消息队列选型待定', content: '消息队列还没定，要不要下周再定？' })) as { sessionId: string };
+    const isListed = async () => ((await call('get_unresolved', { limit: 50, max_age_days: 0 })) as { unresolved: Array<{ provenance: { sessionId: string } }> })
+      .unresolved.some((u) => u.provenance.sessionId === pending.sessionId);
+    expect(await isListed()).toBe(true);
+    const settled = (await call('save_note', { title: '消息队列选型已定', content: '决定采用 Redis Streams 作为消息队列，不再讨论。', supersedes: pending.sessionId })) as { ok: boolean };
+    expect(settled.ok).toBe(true);
+    expect(await isListed()).toBe(false);
   });
 });

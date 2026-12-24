@@ -10,6 +10,8 @@ export interface JudgeOptions {
   idleMin: number;
   cooldownH: number;
   stats?: StatsCounter;
+  /** [recall 1202] 项目根：给了提取才能把绝对路径转相对、标注文件是否还在 */
+  root?: string;
 }
 
 export interface JudgeResult { toPending: number; confirmed: number }
@@ -31,7 +33,7 @@ export function runJudge(db: DB, o: JudgeOptions): JudgeResult {
   const toConfirm = dueConfirm(db, o.projectId, cooldownCutoff);
   let confirmed = 0;
   for (const id of toConfirm) {
-    if (confirmSession(db, id, o.now.toISOString())) confirmed++;
+    if (confirmSession(db, id, o.now.toISOString(), { root: o.root })) confirmed++;
   }
   o.stats?.increment('confirmed', confirmed);
 

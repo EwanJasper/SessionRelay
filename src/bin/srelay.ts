@@ -105,6 +105,7 @@ program
   .option('--since <date>')
   .option('--until <date>')
   .option('--limit <n>', '默认 10')
+  .option('--include-superseded', '连已被新笔记取代的旧笔记一起返回（逐条注明被谁取代）')
   .option('--json', '机器格式')
   .action(async (q: string[], flags) => {
     const { cmdSearch } = await import('../cli/query.js');
@@ -120,10 +121,11 @@ program
 
 program
   .command('list')
-  .description('列出会话')
+  .description('列出会话（已被新笔记取代的旧笔记默认不列）')
   .option('--source <s>')
   .option('--state <st>')
   .option('--limit <n>', '默认 20')
+  .option('--include-superseded', '连已被新笔记取代的旧笔记一起列出')
   .option('--json')
   .action(async (opts) => {
     const { cmdList } = await import('../cli/query.js');
@@ -137,6 +139,16 @@ program
   .option('--reset', '清零')
   .option('--json')
   .action(async (opts) => { const { cmdStats } = await import('../cli/misc.js'); await cmdStats(opts); });
+
+program
+  .command('hook-context')
+  .description('（内部）hook 进场记忆提示：stdin 喂 hook JSON，命中则输出 additionalContext（任何失败静默 exit 0）')
+  .option('--event <event>', 'hook 事件：prompt | session-start', 'prompt')
+  .option('--text <text>', '调试：直接给消息文本，不读 stdin')
+  .action(async (f: { event?: string; text?: string }) => {
+    const { cmdHookContext } = await import('../cli/hook-context.js');
+    await cmdHookContext(f);
+  });
 
 program
   .command('doctor')
@@ -238,9 +250,18 @@ program
 
 program
   .command('history <filePath>')
-  .description('某文件被哪些会话讨论过')
+  .description('某文件被哪些会话改过 / 读过 / 提到过（工具调用索引 + 正文，分叉副本折并）')
+  .option('--limit <n>', '默认 20，上限 100')
   .option('--json')
-  .action(async (f: string, o) => { const { cmdHistory } = await import('../cli/meta.js'); await cmdHistory(f, o); });
+  .action(async (f: string, o) => { const { cmdHistory } = await import('../cli/meta.js'); await cmdHistory(f, { json: o.json, limit: o.limit ? Number(o.limit) : undefined }); });
+
+program
+  .command('reextract [idPrefix]')
+  .description('按当前提取规则重跑会话的元数据提取（topics / decisions / 文件索引等）。升级提取规则后跑一次；不改状态、不动笔记标签')
+  .option('--all', '全部有消息的会话（默认；给了 idPrefix 则只跑它）')
+  .option('--vectors', '同时按新的输入重算语义向量（语义检索未启用时跳过）')
+  .option('--json')
+  .action(async (id: string | undefined, f) => { const { cmdReextract } = await import('../cli/reextract.js'); await cmdReextract({ id, all: f.all, json: f.json, vectors: f.vectors }); });
 
 program
   .command('related <sessionIdPrefix>')

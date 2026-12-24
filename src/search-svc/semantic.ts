@@ -9,6 +9,8 @@ import { pathToFileURL } from 'node:url';
 import type { DB } from '../store/db.js';
 import type { RelayConfig } from '../shared/config.js';
 import { loadSessionVectors, upsertSessionVector, vectorSignature, pendingSemanticTargets } from '../store/db.js';
+import { isInjectedMessage } from '../core/extract/extract.js';
+import { collapseLineage } from './lineage.js';
 import type { ExtraWhere } from './engine.js';
 
 export const DEFAULT_MODEL = 'Xenova/bge-small-zh-v1.5';
@@ -50,7 +52,10 @@ export function l2(v: Float32Array): Float32Array {
 
 // 注意：绝不能用 ~/.sessionrelay —— findRelayRoot 向上探测的是该目录名，
 // 在家目录创建它会把用户主目录误判为"已初始化项目"，污染所有子目录的 init（实测踩过）
-export const semanticCacheDir = (): string => path.join(os.homedir(), '.sessionrelay-semantic');
+// [recall 1202] SRELAY_SEMANTIC_CACHE_DIR 可重定向（先例：SRELAY_REGISTRY_DIR）——给测试用：
+// 之前语义测试会去解析真实家目录里的 transformers 安装，是整套测试里唯一碰真实用户目录的地方。
+export const semanticCacheDir = (): string =>
+  process.env.SRELAY_SEMANTIC_CACHE_DIR || path.join(os.homedir(), '.sessionrelay-semantic');
 
 /** 解析用户缓存目录里的 transformers.js 入口；不可用返回 null（不抛——降级语义） */
 export function resolveTransformersEntry(): string | null {
@@ -63,16 +68,24 @@ export function resolveTransformersEntry(): string | null {
   }
 }
 
-let transformersPipeline: ((t: string, m: string, o?: Record<string, unknown>) => Promise<(input: string[], o: Record<string, unknown>) => Promise<Float32Array[][]>>) | null = null;
+type PipelineFn = (t: string, m: string, o?: Record<string, unknown>) => Promise<(input: string[], o: Record<string, unknown>) => Promise<Float32Array[][]>>;
+interface TransformersModule {
+  pipeline: PipelineFn;
+  env?: { allowRemoteModels?: boolean; remoteHost?: string };
+}
+
+let transformersPipeline: PipelineFn | null = null;
 
 async function getPipeline(model: string) {
   if (transformersPipeline) return transformersPipeline;
   const entry = resolveTransformersEntry();
-  if (!entry) throw new Error('transformers.js 未安装（srelay semantic enable 安装，或 npm i --prefix ~/.sessionrelay/semantic @huggingface/transformers）');
-  const mod = (await import(pathToFileURL(entry).href)) as {
-    pipeline: (t: string, m: string, o?: Record<string, unknown>) => Promise<(input: string[], o: Record<string, unknown>) => Promise<Float32Array[][]>>;
-    env?: { allowRemoteModels?: boolean; remoteHost?: string };
-  };
+  if (!entry) throw new Error('transformers.js 未安装（srelay semantic enable 安装，或 npm i --prefix ~/.sessionrelay-semantic @huggingface/transformers）');
+  // [recall 1202] 入口可能是 CommonJS 构建（transformers.node.cjs）：动态 import 只拿得到 default，
+  // pipeline / env 挂在 default 上。此前直接取 mod.pipeline 得到 undefined，又被 getEmbedder 的降级吞掉——
+  // 这类安装上语义检索从未生效（实测：模型早已缓存、加载只要 170ms，却一直报"模型暂不可用"）。
+  const imported = (await import(pathToFileURL(entry).href)) as Partial<TransformersModule> & { default?: TransformersModule };
+  const mod: TransformersModule = imported.pipeline ? (imported as TransformersModule) : (imported.default ?? (imported as TransformersModule));
+  if (typeof mod.pipeline !== 'function') throw new Error(`transformers.js 入口没有 pipeline：${entry}`);
   // 国内镜像（transformers.js env；HF_ENDPOINT 由用户 shell 提供时透传）
   if (mod.env && process.env.HF_ENDPOINT) mod.env.remoteHost = process.env.HF_ENDPOINT;
   transformersPipeline = mod.pipeline;
@@ -111,8 +124,10 @@ export async function getEmbedder(cfg: RelayConfig): Promise<Embedder | null> {
     const e = await createTransformersEmbedder(model);
     cachedEmbedder = { model, e };
     return e;
-  } catch {
-    return null; // 依赖损坏/离线：降级纯 FTS（doctor/status 负责显性提示）
+  } catch (err) {
+    // 依赖损坏/离线：降级纯 FTS。静默是设计（R3），但排障需要出口——SRELAY_DEBUG=1 时把原因写到 stderr
+    if (process.env.SRELAY_DEBUG) console.error(`[semantic] embedder 不可用，降级纯 FTS：${(err as Error)?.message ?? err}`);
+    return null;
   }
 }
 
@@ -167,8 +182,13 @@ export async function semanticSearch(
       if (d >= threshold) scored.push({ sessionId: id, score: d });
     }
     scored.sort((a, b) => b.score - a.score);
-    return scored.slice(0, SEMANTIC_TOP_K);
-  } catch {
+    if (process.env.SRELAY_DEBUG) console.error(`[semantic] 候选 ${candidates.length} · 向量 ${vectors.size} · 过阈值 ${scored.length} · 阈值 ${threshold}`);
+    // [recall 1202] 同族副本的向量几乎相同（历史整份复制），会把 top-K 名额占满——引擎折并后只剩 1 条，
+    // 别的语义命中白白丢掉。先按谱系折并再截 K，语义名额才落在不同的事上。
+    const collapsed = collapseLineage(db, scored);
+    return collapsed.slice(0, SEMANTIC_TOP_K).map(({ sessionId, score }) => ({ sessionId, score }));
+  } catch (err) {
+    if (process.env.SRELAY_DEBUG) console.error(`[semantic] 查询失败，降级纯 FTS：${(err as Error)?.message ?? err}`);
     return null; // R3：推理任何异常 → 降级
   }
 }
@@ -201,14 +221,13 @@ export async function digestSemantic(db: DB, cfg: RelayConfig, opts: { projectId
   let embedded = 0, failed = 0;
   for (const t of targets) {
     try {
-      // 正文在 SQLite 端限量截断（前 30 条 × 每条 200 字）：大会话不再全量拼接（内存审核 P1-1）
-      const row = db.prepare(`
-        SELECT
-          (SELECT title FROM sessions WHERE id = ?) AS t,
-          (SELECT group_concat(substr(content, 1, 200), ' ') FROM
-            (SELECT content FROM messages WHERE session_id = ? ORDER BY seq_num LIMIT 30)) AS body
-      `).get(t.id, t.id) as { t: string | null; body: string | null };
-      const vec = await embedder.embed(semanticInputOf(row.t, row.body ?? ''));
+      // 正文取前 30 条 × 每条 200 字；[recall 1202] 先跳过注入消息（token 统计 / TodoWrite 提醒 / 任务通知，
+      // 实测占 user 消息的大头），多取 3 倍再过滤，保证 30 条额度落在真实对话上。
+      // 仍取不到 30 条属正常（短会话）；标题 + 首批对话已能代表会话主题。
+      const title = (db.prepare('SELECT title FROM sessions WHERE id = ?').get(t.id) as { title: string | null } | undefined)?.title ?? null;
+      const parts = (db.prepare('SELECT substr(content, 1, 200) AS c FROM messages WHERE session_id = ? ORDER BY seq_num LIMIT 90').all(t.id) as Array<{ c: string }>)
+        .map((r) => r.c).filter((c) => !isInjectedMessage(c)).slice(0, 30);
+      const vec = await embedder.embed(semanticInputOf(title, parts.join(' ')));
       upsertSessionVector(db, t.id, embedder.model, vec);
       failedSkip.delete(t.id); // 曾失败后成功 → 解除跳过
       embedded++;

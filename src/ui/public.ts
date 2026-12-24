@@ -140,7 +140,6 @@ export const HTML: string = `<!doctype html>
   if (t0) { sessionStorage.setItem('srelay-token', t0); history.replaceState(null, '', '/'); }
   TOKEN = sessionStorage.getItem('srelay-token');
 
-  var MSG_PAGE = 50;
   var state = {
     projects: [], sel: null, sessFilter: { state: '', source: '', q: '', day: '' }, page: 1, days: 30, metric: 'msgs',
     bySourceKeys: [],
@@ -538,7 +537,7 @@ export const HTML: string = `<!doctype html>
   // ── 会话详情 ──
   function openSession(id, focusSeq) {
     state.view = 'session';
-    state.sess = { id: id, meta: null, from: 1, kw: '', results: null, hlSeq: focusSeq || null };
+    state.sess = { id: id, meta: null, from: 1, kw: '', results: null, hlSeq: focusSeq == null ? null : focusSeq };
     loadSessionMeta();
   }
 
@@ -557,11 +556,11 @@ export const HTML: string = `<!doctype html>
         return '<div class="mono" style="color:var(--dim);padding:1px 0">' + esc(f) + '</div>';
       }).join('');
       var dec = (m.decisions || []).length ? m.decisions.map(function (x) {
-        return '<div class="list-item clickable" data-seq="' + (x.seq || '') + '"><span class="src">#' + (x.seq || '?') + (x.at ? ' · ' + fmtDate(x.at) : '') + '</span><span class="t">' + esc(x.text) + '</span></div>';
+        return '<div class="list-item clickable" data-seq="' + (x.seq == null ? '' : x.seq) + '"><span class="src">#' + (x.seq == null ? '?' : x.seq) + (x.at ? ' · ' + fmtDate(x.at) : '') + '</span><span class="t">' + esc(x.text) + '</span></div>';
       }).join('') : '<div class="empty">本会话无已提取决策</div>';
       var qs = (m.questions || []);
       var qhtml = qs.length ? qs.map(function (x) {
-        return '<div class="list-item' + (x.seq ? ' clickable' : '') + '"' + (x.seq ? ' data-seq="' + x.seq + '"' : '') + '><span class="src">#' + (x.seq || '?') + '</span><span class="t">' + esc(x.q) + (x.unresolved ? ' <span class="pill warn">未决</span>' : '') + '</span></div>';
+        return '<div class="list-item' + (x.seq != null ? ' clickable' : '') + '"' + (x.seq != null ? ' data-seq="' + x.seq + '"' : '') + '><span class="src">#' + (x.seq == null ? '?' : x.seq) + '</span><span class="t">' + esc(x.q) + (x.unresolved ? ' <span class="pill warn">未决</span>' : '') + '</span></div>';
       }).join('') : '<div class="empty">无关键问题记录</div>';
       $('detail').innerHTML =
         '<div class="card"><div class="backrow"><button id="s-back">← 返回项目</button>' +
@@ -595,11 +594,10 @@ export const HTML: string = `<!doctype html>
       Array.prototype.forEach.call(document.querySelectorAll('.list-item.clickable[data-seq]'), function (el) {
         el.onclick = function () {
           var sq = Number(el.getAttribute('data-seq'));
-          if (sq > 0) jumpToSeq(sq);
+          if (sq >= 0 && el.getAttribute('data-seq') !== '') jumpToSeq(sq);
         };
       });
-      var maxSeq = m.messageCount;
-      var from = s.hlSeq ? Math.floor((s.hlSeq - 1) / MSG_PAGE) * MSG_PAGE + 1 : Math.max(1, Math.floor((maxSeq - 1) / MSG_PAGE) * MSG_PAGE + 1);
+      var from = s.hlSeq == null ? Number.MAX_SAFE_INTEGER : s.hlSeq;
       loadSessionMessages(from);
     }).catch(function (e) {
       $('detail').innerHTML = '<div class="card"><button id="s-back">← 返回项目</button><div class="empty" style="color:var(--bad)">会话加载失败：' + esc(e.message) + '</div></div>';
@@ -615,7 +613,7 @@ export const HTML: string = `<!doctype html>
       var pagerHtml =
         '<button data-nav="first"' + (d.page <= 1 ? ' disabled' : '') + '>首页</button>' +
         '<button data-nav="prev"' + (d.page <= 1 ? ' disabled' : '') + '>上一页</button>' +
-        '<span>第 ' + d.page + ' / ' + d.pages + ' 页 · 消息 #' + d.from + '-#' + d.to + ' / 共 ' + d.maxSeq + ' 条</span>' +
+        '<span>第 ' + d.page + ' / ' + d.pages + ' 页 · 消息 #' + d.from + '-#' + d.to + ' / 共 ' + d.total + ' 条</span>' +
         '<button data-nav="next"' + (d.page >= d.pages ? ' disabled' : '') + '>下一页</button>' +
         '<button data-nav="last"' + (d.page >= d.pages ? ' disabled' : '') + '>末页</button>';
       ['m-pager-top', 'm-pager-bottom'].forEach(function (pid) {
@@ -625,10 +623,10 @@ export const HTML: string = `<!doctype html>
           b.onclick = function () {
             var nav = b.getAttribute('data-nav');
             var f2 = d.from;
-            if (nav === 'first') f2 = 1;
-            else if (nav === 'prev') f2 = Math.max(1, d.from - MSG_PAGE);
-            else if (nav === 'next') f2 = d.from + MSG_PAGE;
-            else f2 = Math.floor((d.maxSeq - 1) / MSG_PAGE) * MSG_PAGE + 1;
+            if (nav === 'first') f2 = 0;
+            else if (nav === 'prev') f2 = d.previous;
+            else if (nav === 'next') f2 = d.to + 1;
+            else f2 = d.maxSeq;
             s.hlSeq = null;
             loadSessionMessages(f2);
           };
@@ -642,7 +640,7 @@ export const HTML: string = `<!doctype html>
           '<div class="msg-body">' + escMark(m.content, s.kw) + (m.truncated ? '<div class="empty" style="padding:4px 0 0">…（正文超长，已截断显示前 4000 字，全文共 ' + m.fullLen + ' 字——用 srelay show 查看）</div>' : '') + '</div>' +
           '</div>';
       }).join('');
-      if (s.hlSeq) {
+      if (s.hlSeq != null) {
         var target = $('msg-' + s.hlSeq);
         if (target) target.scrollIntoView({ block: 'center' });
       } else {
@@ -673,7 +671,7 @@ export const HTML: string = `<!doctype html>
 
   function jumpToSeq(seq) {
     var s = state.sess;
-    var from = Math.floor((seq - 1) / MSG_PAGE) * MSG_PAGE + 1;
+    var from = seq;
     s.hlSeq = seq;
     loadSessionMessages(from);
   }

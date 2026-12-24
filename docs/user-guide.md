@@ -261,8 +261,50 @@ srelay search "JWT" --json               # 机器输出
 srelay decisions                # 全部已确认决策（带出处）
 srelay decisions --topic "数据库" # 按话题过滤
 srelay unresolved               # 讨论过但没定论的
-srelay history src/db/schema.sql # 某文件的跨会话讨论史
+srelay history src/db/schema.sql # 某文件谁改过 / 读过 / 提到过（工具调用索引 + 正文，附最近提交）
 ```
+
+`srelay unresolved` 只看近 14 天的问题：未决不会自动关闭，老问题没被再问起就该淡出。
+
+### 记忆会过期：让旧笔记让位
+
+笔记写下的那天是真的，之后会变——"分支未合并"后来合并了，"方案待定"后来定了。SessionRelay 不改写旧笔记（会话内容不可变），而是让新笔记声明"我取代它"：
+
+- **AI 侧**：`save_note(supersedes=<旧笔记 id>)`，写新笔记时带上被取代的旧笔记。旧笔记随即从 `search_sessions` / `list_sessions` / `get_decisions` / `get_unresolved` / 开场简报里消失；仍可用 `get_session_detail` 回看，结果里带 `supersededBy`。想恢复旧笔记：删掉新笔记（`srelay forget <新笔记 id>`）。
+- **开场简报与进场指针带日期**：≥ 7 天的状态类记录（未合并 / 待审核 / 进行中…）会标 ⚠，并提示以仓库与系统现状为准。
+- **人这边**：`srelay search` / `srelay list` / `srelay history` 默认同样不列被取代的笔记。
+
+```bash
+srelay list --include-superseded                  # 连已被取代的旧笔记一起列，逐条注明被谁取代
+srelay search "集成分支" --include-superseded
+srelay show <id>                                  # 被取代的会话首行提示"已被「…」取代"
+```
+
+> 提取规则升级后（例如决策提取改为保留最新 10 条），存量会话不会自己重算，需要 `srelay reextract` 批量刷新。
+
+### 找文件、找提交（[design-recall](design-recall.md)）
+
+"这个文件上次是谁在哪个会话里改的、为什么这么改"——`history` 按 agent **实际工具调用**回答，比从聊天文字里猜准得多：
+
+```bash
+srelay history app/src/main/java/Foo.kt       # 改过 > 读过 > 正文提到；分叉副本折并；末尾列最近 10 次提交
+srelay history Foo.kt                        # 光文件名也行（同名不同目录的都列出，matchedPath 标实际路径）
+srelay history app/Foo.kt --limit 5 --json   # 机器格式
+```
+
+每条带 `aroundMsg`（第一次动它的消息序号），可以直接 `srelay show <id> --range N:` 跳到现场；MCP 里对应 `get_session_detail(start_msg=N)`、`get_session_detail(include_code:true)`（会话动过的文件 + 时间窗内的提交，提交带可信度 `mentioned` > `files` > `window`）。
+
+git 关联是查询时现场问 git（不走 shell、8 秒超时），不想要在 `.sessionrelay/config.json` 里加 `"git": { "enabled": false }`。
+
+提取规则升级后（或从旧版本升级后）跑一次，把存量会话的元数据、文件索引刷成新规则：
+
+```bash
+srelay sync                   # 先把工具调用文件补进索引（首轮全量扫一遍，之后增量）
+srelay reextract --vectors    # 重跑提取；--vectors 同时按干净输入重算语义向量
+srelay reextract <id前缀>     # 只跑一个会话
+```
+
+`srelay reextract` 只动提取产物（话题 / 决策 / 文件索引 / 规则摘要），不改状态、不动标签和人工摘要；只跑还有正文的会话（归档会话只剩决策骨架，不会被清空）。
 
 ### 语义检索（可选增强）
 
@@ -363,11 +405,41 @@ AI 依据**工具描述**和**响应提示**决策。推荐把下面这段加进
    涉及既有模块时用 `search_sessions` 查相关历史。
 2. **用户问"之前/上次/为什么当时"**：必须查记忆，
    优先 `get_decisions`（结论）→ `get_session_detail(include_exchanges:true)`（推导过程）。
-3. **实现前**：确认是否已有相关决策，避免推翻已定的方案。
-4. **引用记忆时**：必须说明出处（"根据 8 月 20 日在 ZCode 中的讨论"）。
-5. **得出重要结论时**：调用 `save_note` 记入记忆，供后续会话使用。
-6. **省 token**：先 search 定位 → 再按需深入。响应里有 estimated_tokens 和 hint 跟随引导。
+3. **接手一个文件、或问"上次怎么改的"**：先 `get_file_history(文件路径)`（谁改过 / 读过 / 提到过，
+   带 `aroundMsg` 可跳转），再对目标会话调 `get_session_detail(include_code:true)`（动过的文件 + 时间窗内的提交；
+   提交可信度 `mentioned` > `files` > `window`，`window` 只是时间上撞得到，别当成它做的）。
+4. **实现前**：确认是否已有相关决策，避免推翻已定的方案。
+5. **引用记忆时**：必须说明出处（"根据 8 月 20 日在 ZCode 中的讨论"）。
+6. **得出重要结论时**：调用 `save_note` 记入记忆，供后续会话使用。
+7. **省 token**：先 search 定位 → 再按需深入。响应里有 estimated_tokens 和 hint 跟随引导。
 ```
+
+### 进场记忆提示（hook，可选）
+
+上面靠 AI 自觉调工具；hook 则是**自动**的：每次你发消息，`srelay hook-context` 先从这句话里抽通用实体
+（任意链接域名 / 工单号 / 提交号 / 文件路径，不维护任何名单），本地查一遍记忆库，命中就把"指针"
+（哪条记忆、因什么命中、先读再动手）注入给 AI。效果：丢一个以前折腾过的链接进来，当年
+`save_note` 固化的访问方法自动浮现，不用你喊"去查查记忆"。
+
+```json
+// ~/.zcode/cli/config.json（ZCode；hooks.enabled 需为 true）
+{
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "UserPromptSubmit": [{ "hooks": [{ "type": "process", "command": "node",
+        "args": ["/path/to/sessionrelay/dist/srelay.js", "hook-context", "--event", "prompt"], "timeoutMs": 5000 }] }],
+      "SessionStart":    [{ "hooks": [{ "type": "process", "command": "node",
+        "args": ["/path/to/sessionrelay/dist/srelay.js", "hook-context", "--event", "session-start"], "timeoutMs": 5000 }] }]
+    }
+  }
+}
+```
+
+- **只注入指针**（标题 + 会话 id + 命中原因），凭据本体绝不出现在注入里——AI 按需 `get_session_detail` 读取。
+- **session-start** 额外给开场简报：最近在做什么、最近结论、未决问题数。
+- 非接入项目 / 库打不开 / 输入不是 JSON，一律静默 exit 0，不影响正常对话。实测单次约 100-150ms。
+- 手工预演：在项目目录跑 `node dist/srelay.js hook-context --text "分析 https://某链接"`。
 
 ### 16 个工具速览
 
@@ -376,12 +448,12 @@ AI 依据**工具描述**和**响应提示**决策。推荐把下面这段加进
 
 | 工具 | 何时用 |
 |------|--------|
-| `search_sessions` | 找相关历史讨论（出处块强制） |
-| `get_session_detail` | 查看对话内容（role 过滤 / 分页 / 20KB 预算） |
+| `search_sessions` | 找相关历史讨论（出处块强制；分叉副本折并，`kind` / `parentId` / `alsoIn`） |
+| `get_session_detail` | 查看对话内容（role 过滤 / 分页 / 20KB 预算；默认跳过系统注入消息；`include_code` 附带动过的文件 + 提交） |
 | `list_sessions` | 浏览所有会话 |
-| `get_decisions` | 拿全部技术决策 |
-| `get_file_history` | 某文件的跨会话讨论史 |
-| `get_unresolved` | 未决问题清单 |
+| `get_decisions` | 拿技术决策（去重；默认最近 100 条，`since` / `limit` 可调） |
+| `get_file_history` | 某文件谁改过 / 读过 / 提到过（工具调用索引，改过 > 读过 > 提到，附最近提交） |
+| `get_unresolved` | 未决问题清单（默认只看近 14 天；`max_age_days: 0` 看全部） |
 | `get_stats` | 记忆库规模 |
 | `suggest_related_sessions` | 以会话为锚找相关讨论（导航线索，不过 scope） |
 | `set_scope` | 检索边界逃生口 |
@@ -394,11 +466,11 @@ AI 依据**工具描述**和**响应提示**决策。推荐把下面这段加进
 | 工具 | 能力 | 边界 |
 |------|------|------|
 | `annotate_session` | 打标签/写摘要 | 只改元数据 |
-| `save_note` | 结论入记忆 | 可识别可审计 |
+| `save_note` | 结论入记忆；`supersedes` 指明被本笔记取代的旧笔记 | 可识别可审计；取代关系可撤销（删新笔记即可） |
 | `export_handoff` | 导出交接包 | 只读 |
 | `import_handoff` | 导入交接包 | 默认隔离 |
 | `release_quarantine` | 放行隔离正文 | 显式调用 |
-| `link_sessions` | 建立会话关联 | 可撤销 |
+| `link_sessions` | 建立会话关联（`supersedes` = 取代，被取代方从检索出口让位） | 可撤销 |
 | `get_linked_sessions` | 查询关联 | 只读 |
 
 </details>
@@ -621,7 +693,7 @@ srelay sync --backfill all               # 全量回填
 srelay search <关键词>                    # 中文搜索
 srelay decisions [--topic T]             # 决策列表
 srelay unresolved                        # 未决问题
-srelay history <文件路径>                 # 文件讨论史
+srelay history <文件路径> [--limit N]     # 文件谁改过/读过/提到过（附最近提交）
 srelay list [--source S] [--json]        # 列出会话
 srelay show <ID> [--range a:b]           # 查看对话
 srelay status [--json]                   # 总览面板
@@ -642,6 +714,7 @@ srelay archive --days 90 --dry-run       # 预览
 srelay archive --days 90                 # 归档
 srelay archive --history --verbose       # 审计历史
 srelay rebuild --force                   # 从源恢复
+srelay reextract [--vectors] [id前缀]     # 按当前规则重跑提取（升级后跑一次；--vectors 重算向量）
 
 # ═══ 遗忘（删除权在人，AI 无删除工具） ═══
 srelay forget <id|前缀>                  # 预览

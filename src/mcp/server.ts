@@ -12,10 +12,14 @@ import { loadConfig, type RelayConfig } from '../shared/config.js';
 import { dbFile, findRelayRoot, relayDir } from '../shared/paths.js';
 import { touchRegistry, registryCandidates, type RegistryCandidate } from '../shared/registry.js';
 import { openExisting, listSessions, listDecisions, listUnresolved,
-         getMessageRange, findSessionByPrefix, getSession, countsByState, countsBySource,
+         findSessionByPrefix, getSession, countsByState, countsBySource,
          insertScopeLog, addSessionLink, getLinkedSessions, createNoteSession,
-         getSessionFull, metaTextOf, type DB } from '../store/db.js';
+         getSessionFull, metaTextOf, checkSupersede, supersedeSession, supersededByMap,
+         NOT_SUPERSEDED_WHERE, type DB, type LinkKind } from '../store/db.js';
 import { searchSessions } from '../search-svc/engine.js';
+import { loadLineage } from '../search-svc/lineage.js';
+import { fileHistory, fileHistoryHint, sessionCode, commitsForFile } from '../search-svc/file-history.js';
+import { isInjectedMessage } from '../core/extract/extract.js';
 import { runExport, runExportMarkdown } from '../relay/export.js';
 import { runImport, runRelease } from '../relay/import.js';
 import { ZipSlipError, IntegrityError } from '../relay/hop.js';
@@ -25,12 +29,12 @@ import { isDaemonAlive } from '../shared/lock.js';
 import pkg from '../../package.json' with { type: 'json' };
 const VERSION: string = pkg.version;
 import type { ScopePredicate } from '../core/scope/evaluator.js';
-import { compilePredicate } from '../core/scope/evaluator.js';
+import { compilePredicate, intersect } from '../core/scope/evaluator.js';
 import { assembleScope } from '../core/scope/assemble.js';
 import { loadScopeFile, saveScopeFile, makeScopeFile } from '../core/scope/scopeFile.js';
 
 /** 一次工具调用时的服务上下文（连接内可随项目选中而切换） */
-export interface ServeCtx { root: string; db: DB; cfg: RelayConfig; project: string }
+export interface ServeCtx { root: string; db: DB; cfg: RelayConfig; project: string; via?: 'env' | 'cwd' | 'roots' | 'registry' | 'project' }
 
 /** 解析失败指导载荷经此抛出，由 guard 统一转 isError 工具响应（design §4） */
 export class UnresolvedProject extends Error {
@@ -109,26 +113,44 @@ export function buildServer(get: () => ServeCtx, select?: (p: string) => Promise
 
   server.registerTool('search_sessions', {
     title: '搜索历史会话',
-    description: '搜索本项目的历史会话记忆。何时用：用户问"之前/上次/为什么当时/我们讨论过吗"、接手项目需要背景、实现前确认已有决策、报错排查怀疑有历史结论。何时不调：纯新问题、当前对话刚说过的内容',
-    inputSchema: { query: z.string().describe('搜索词，支持 "短语" 精确匹配'), limit: z.number().optional(), ...zPred, ...zProject },
-  }, guard(async (args: { query: string; limit?: number; project?: string } & zPredShape) => {
+    description: '搜索本项目的历史会话记忆。何时用：用户问"之前/上次/为什么当时/我们讨论过吗"、接手项目需要背景、实现前确认已有决策、报错排查怀疑有历史结论。何时不调：纯新问题、当前对话刚说过的内容。结果说明：同一对话的分叉副本/子会话已折并为一条（其余成员列在 alsoIn）；kind=note 是人工笔记，通常最值得先看；kind=subagent_child|workflow_child 是子会话，要"为什么"先看 parentId 指向的对话。已被新笔记取代的旧笔记默认不在结果里（include_superseded=true 可看，带 supersededBy）；带日期的状态类结论（未合并/未推送/待办…）可能已变化，以仓库与系统现状为准',
+    inputSchema: { query: z.string().describe('搜索词，支持 "短语" 精确匹配'), limit: z.number().optional(), include_superseded: z.boolean().optional().describe('true = 连已被新笔记取代的旧笔记一起返回（每条带 supersededBy）'), ...zPred, ...zProject },
+  }, guard(async (args: { query: string; limit?: number; include_superseded?: boolean; project?: string } & zPredShape) => {
     const cur = get();
     const callPred = predFrom(args);
     // T28：每次调用重新装配（scope.json 热更新）
     const asm = assembleScope({ root: cur.root, cfg: cur.cfg, callPred, includeAuto: true });
+    // [staleness 1209] 已被取代的会话默认不进字面与语义两路（见 store/db.ts NOT_SUPERSEDED_WHERE）
+    const extra = args.include_superseded ? asm.where : intersect(asm.where, NOT_SUPERSEDED_WHERE);
     // 语义补充命中（design-semantic：未启用返回 null = 纯 FTS，行为与 0.2.5 等价）
     const { semanticSearch } = await import('../search-svc/semantic.js');
-    const semHits = await semanticSearch(cur.db, cur.cfg, args.query, { project: cur.project, extraWhere: asm.where });
-    const hits = searchSessions(cur.db, { project: cur.project, query: args.query, limit: args.limit ?? 10, extraWhere: asm.where, semanticHits: semHits });
-    const out = hits.map((h) => ({
-      ...sessionBrief(cur.db, h.sessionId),
-      score: Number(h.score.toFixed(3)),
-      coverage: h.coverage,
-      viaMeta: h.viaMeta,
-      viaSemantic: h.viaSemantic ?? false,
-      snippet: h.snippet,
-      provenance: { ...sessionBrief(cur.db, h.sessionId), msg: h.seq, note: `get_session_detail 可取全文` },
-    }));
+    const semHits = await semanticSearch(cur.db, cur.cfg, args.query, { project: cur.project, extraWhere: extra });
+    const hits = searchSessions(cur.db, { project: cur.project, query: args.query, limit: args.limit ?? 10, extraWhere: extra, semanticHits: semHits });
+    // [recall 1202] 谱系信息一次取齐：kind / parentId 让 AI 分得清"正式对话 / 分叉副本 / 子会话 / 笔记"
+    const lineage = loadLineage(cur.db, hits.map((h) => h.sessionId));
+    const superseded = args.include_superseded ? supersededByMap(cur.db, hits.map((h) => h.sessionId)) : null;
+    const out = hits.map((h) => {
+      const brief = sessionBrief(cur.db, h.sessionId);
+      const node = lineage.get(h.sessionId);
+      const kind = node?.kind ?? (brief.source === 'note' ? 'note' : undefined);
+      const sup = superseded?.get(h.sessionId);
+      return {
+        ...brief,
+        ...(kind ? { kind } : {}),
+        ...(node?.parentId ? { parentId: node.parentId } : {}),
+        ...(sup ? { supersededBy: sup } : {}),
+        score: Number(h.score.toFixed(3)),
+        coverage: h.coverage,
+        viaMeta: h.viaMeta,
+        viaSemantic: h.viaSemantic ?? false,
+        snippet: h.snippet,
+        ...(h.alsoIn?.length ? {
+          alsoIn: h.alsoIn.map((m) => ({ sessionId: m.sessionId, title: m.title, kind: m.kind ?? undefined, lastEventAt: m.lastEventAt, messageCount: m.messageCount })),
+          alsoInTruncated: h.alsoInTruncated ?? false,
+        } : {}),
+        provenance: { ...brief, msg: h.seq, note: `get_session_detail 可取全文` },
+      };
+    });
     // token 感知：告诉 AI 本次响应量 + 省 token 的深入路径
     const respBytes = Buffer.byteLength(JSON.stringify(out), 'utf8');
     const tokenHint = `本次响应约 ${Math.round(respBytes / 3)} tokens。深入时省 token：get_session_detail(role:'user') 只看用户提问；get_decisions() 直接拿结论`;
@@ -150,42 +172,58 @@ export function buildServer(get: () => ServeCtx, select?: (p: string) => Promise
       end_msg: z.number().optional().describe('结束消息序号（含）'),
       role: z.enum(['user', 'assistant']).optional().describe('只取该角色的消息（user=用户提问，轻量）'),
       include_exchanges: z.boolean().optional().describe('附带关键往返（用户提问+AI结论对，约 3KB）——理解"为什么"的中间粒度，省去拉全文'),
+      include_injected: z.boolean().optional().describe('默认会跳过系统注入消息（token 统计 / TodoWrite 提醒 / 后台任务通知等，它们在源端被存成 user 角色）。要看原件时传 true'),
+      include_code: z.boolean().optional().describe('附带这个会话动过的文件（工具改过/读过）和会话期间仓库里的提交。提交带可信度：mentioned=提交号在对话里出现过（最准）> files=改了会话动过的文件 > window=只落在时间窗内（并行开了多个会话时有噪音）。默认最多 10 条提交。想知道"上次具体改了什么代码"时用'),
+      code_limit: z.number().optional().describe('include_code 时最多返回多少条提交（默认 10，上限 100）；hint 里提示被截断时调大'),
       max_chars: z.number().optional().describe('单条截断长度（默认 1000；需全文时显式传大值如 5000）'),
       ...zProject,
     },
-  }, guard(async (args: { session_id: string; start_msg?: number; end_msg?: number; role?: 'user' | 'assistant'; include_exchanges?: boolean; max_chars?: number }) => {
-    const { db, project } = get();
+  }, guard(async (args: { session_id: string; start_msg?: number; end_msg?: number; role?: 'user' | 'assistant'; include_exchanges?: boolean; include_injected?: boolean; include_code?: boolean; code_limit?: number; max_chars?: number }) => {
+    const { db, project, root, cfg } = get();
     const s = findSessionByPrefix(db, args.session_id, project) ?? getSession(db, args.session_id);
     if (!s) return toolOut({ found: false, reason: '未找到会话' });
+    // [staleness 1209] 被取代的会话仍可直接取（顺着链接回看旧版本），但必须带着"已被谁取代"
+    const supersededBy = supersededByMap(db, [s.id]).get(s.id);
     const DEFAULT_MSGS = 20;    // 上下文安全护栏（D22）
     const DEFAULT_CHARS = 1000;
     const HARD_TOTAL = 50 * 1024; // 50KB 硬顶
-
-    const from = args.start_msg ?? 1;
-    const requestedTo = args.end_msg ?? Math.max(s.message_count, 1);
-    const to = Math.min(requestedTo, from + DEFAULT_MSGS - 1); // 不指定 end_msg 时最多 20 条
-    const cap = args.max_chars ?? DEFAULT_CHARS;
-
-    let msgs = getMessageRange(db, s.id, from, to);
-    if (args.role) msgs = msgs.filter((m) => m.role === args.role);
+    const from = args.start_msg ?? 0;
+    const cap = Math.max(1, args.max_chars ?? DEFAULT_CHARS);
+    // 序号可从 0 开始且不连续，按索引逐行读取，过滤后多看一条判断是否还有下一页。
+    const rows = db.prepare(`SELECT role, content, seq_num, created_at FROM messages
+      WHERE session_id=? AND seq_num BETWEEN ? AND ? ORDER BY seq_num`)
+      .iterate(s.id, from, args.end_msg ?? Number.MAX_SAFE_INTEGER) as Iterable<{
+        role: string; content: string; seq_num: number; created_at: string | null;
+      }>;
 
     // 逐条累积，超 50KB 硬顶即停
     const result: Array<{ seq: number; role: string; content: string; createdAt: string | null }> = [];
     let totalBytes = 0;
-    let sizeTruncated = false;
-    for (const m of msgs) {
+    let truncated = false;
+    for (const m of rows) {
+      if (args.role && m.role !== args.role) continue;
+      if (!args.include_injected && isInjectedMessage(m.content)) continue;
+      if (result.length === DEFAULT_MSGS) { truncated = true; break; }
       const content = m.content.length > cap
         ? m.content.slice(0, cap) + `…(全文 ${m.content.length} 字，max_chars 可调大)`
         : m.content;
       const bytes = Buffer.byteLength(content, 'utf8');
-      if (totalBytes + bytes > HARD_TOTAL) { sizeTruncated = true; break; }
+      if (totalBytes + bytes > HARD_TOTAL) {
+        if (!result.length) return toolOut({ found: true, returned: 0, messages: [], truncated: true,
+          nextFrom: m.seq_num, hint: '单条消息超过 50KB，请调小 max_chars 后重试。' });
+        truncated = true;
+        break;
+      }
       totalBytes += bytes;
       result.push({ seq: m.seq_num, role: m.role, content, createdAt: m.created_at });
     }
 
     // 构建 hint（AI 行动指引——不信任 AI 自觉，用提示引导正确行为）
     const hints: string[] = [];
-    if (to < requestedTo || sizeTruncated) {
+    if (supersededBy) hints.push(`此条已被「${supersededBy.title ?? '（无标题）'}」(${supersededBy.sessionId}) 取代（${supersededBy.supersededAt.slice(0, 10)}），内容可能已过期——以新条为准`);
+    const firstSeq = result[0]?.seq ?? from;
+    const to = result.at(-1)?.seq ?? from;
+    if (truncated) {
       hints.push(`当前显示 ${result.length} 条（共 ${s.message_count} 条）`);
       if (s.message_count > 20) hints.push('建议：role="user" 只看用户提问（通常很少）；get_decisions() 直接拿全部决策；start_msg 翻页');
     }
@@ -199,18 +237,36 @@ export function buildServer(get: () => ServeCtx, select?: (p: string) => Promise
         keyExchanges = parsed?.keyExchanges ?? [];
       } catch { keyExchanges = []; }
     }
+      // [recall 1202] 文件 + 提交（design-recall §5）：git 现场问，失败/超时不影响正文返回
+      let code: unknown = undefined;
+      if (args.include_code) {
+        try {
+          const c = await sessionCode(db, root, cfg, s, { limit: Math.min(Math.max(1, args.code_limit ?? 10), 100) }); // D22 护栏：上限 100
+          code = c;
+          // 长会话动辄几十个提交：说清被截掉的是什么、怎么拿更多
+          if (c.commits.available && c.commits.truncated) {
+            hints.push(`code.commits 共 ${c.commits.total} 条（mentioned ${c.commits.counts.mentioned} / files ${c.commits.counts.files} / window ${c.commits.counts.window}），只返回了 ${c.commits.commits.length} 条；要更多传 code_limit（上限 100）`);
+          }
+        } catch (e) {
+          code = { branch: s.git_branch ?? null, files: [], filesTotal: 0, filesTruncated: false, commits: { available: false, reason: `git 关联失败：${(e as Error).message}` } };
+        }
+      }
     return toolOut({
       found: true,
       session: sessionBrief(db, s.id),
       summary_rule: s.summary_rule,
-      range: [from, from + result.length - 1],
+      range: [firstSeq, to],
       roleFilter: args.role ?? 'all',
       totalInDb: s.message_count,
       returned: result.length,
       totalBytesKB: Math.round(totalBytes / 1024),
       estimated_tokens: Math.round(totalBytes / 3),
-      truncated: to < requestedTo || sizeTruncated,
+      truncated,
+      // 从最后一条实际返回的消息之后继续。
+      ...(truncated && result.length > 0 ? { nextFrom: to + 1 } : {}),
       ...(keyExchanges !== undefined ? { key_exchanges: keyExchanges } : {}),
+      ...(code !== undefined ? { code } : {}),
+      ...(supersededBy ? { supersededBy } : {}),
       ...(hints.length > 0 ? { hint: hints.join('；') } : {}),
       messages: result,
       provenance: { sessionId: s.id, source: s.source, createdAt: s.created_at, state: s.state },
@@ -219,25 +275,42 @@ export function buildServer(get: () => ServeCtx, select?: (p: string) => Promise
 
   server.registerTool('list_sessions', {
     title: '列出会话',
-    description: '按过滤条件列出本项目会话（scope 生效）',
-    inputSchema: { limit: z.number().optional(), state: z.string().optional().describe('active|pending_end|confirmed'), ...zPred, ...zProject },
-  }, guard(async (args: { limit?: number; state?: string; project?: string } & zPredShape) => {
+    description: '按过滤条件列出本项目会话（scope 生效）。已被新笔记取代的旧笔记默认不列（include_superseded=true 可看，带 supersededBy）',
+    inputSchema: { limit: z.number().optional(), state: z.string().optional().describe('active|pending_end|confirmed'), include_superseded: z.boolean().optional().describe('true = 连已被新笔记取代的旧笔记一起列出'), ...zPred, ...zProject },
+  }, guard(async (args: { limit?: number; state?: string; include_superseded?: boolean; project?: string } & zPredShape) => {
     const { root, cfg, db, project } = get();
     const callPred = predFrom(args);
     const asm = assembleScope({ root, cfg, callPred, includeAuto: true });
-    const rows = listSessions(db, { projectId: project, state: args.state, limit: args.limit ?? 20, where: asm.where });
-    return toolOut({ count: rows.length, sessions: rows.map((s) => ({ ...sessionBrief(db, s.id), messageCount: s.message_count, summary: s.summary_rule?.split('\n')[0] ?? null })) });
+    const rows = listSessions(db, { projectId: project, state: args.state, limit: args.limit ?? 20, where: asm.where, includeSuperseded: args.include_superseded });
+    const superseded = args.include_superseded ? supersededByMap(db, rows.map((r) => r.id)) : null;
+    return toolOut({
+      count: rows.length,
+      sessions: rows.map((s) => ({
+        ...sessionBrief(db, s.id), messageCount: s.message_count, summary: s.summary_rule?.split('\n')[0] ?? null,
+        // [recall 1202] 谱系两字段：kind 区分正式对话/分叉副本/子会话；parentId 指回所属对话
+        ...(s.session_kind ? { kind: s.session_kind } : {}),
+        ...(s.parent_session_id ? { parentId: s.parent_session_id } : {}),
+        ...(superseded?.get(s.id) ? { supersededBy: superseded.get(s.id) } : {}),
+      })),
+    });
   }));
 
   server.registerTool('get_decisions', {
     title: '决策列表',
-    description: '本项目全部已确认技术决策（带出处，可回跳）',
-    inputSchema: { topic: z.string().optional(), source: z.string().optional(), ...zProject },
-  }, guard(async (args: { topic?: string; source?: string }) => {
+    description: '本项目技术决策（带出处，可回跳；同一决策只出现一次）。默认返回最近 100 条，truncated=true 时用 since/limit 调整',
+    inputSchema: { topic: z.string().optional(), source: z.string().optional(), since: z.string().optional().describe('只要这个日期之后的决策（ISO）'), limit: z.number().optional().describe('最多返回条数（默认 100，硬顶 500）'), ...zProject },
+  }, guard(async (args: { topic?: string; source?: string; since?: string; limit?: number }) => {
     const { db, project } = get();
-    const rows = listDecisions(db, project, { topic: args.topic, source: args.source });
+    const all = listDecisions(db, project, { topic: args.topic, source: args.source, since: args.since });
+    // [recall 1202] 默认只给最近 100 条（D22 上下文护栏）：此前不设上限，几百个会话的项目一次能回十几万字符
+    const limit = Math.min(Math.max(1, args.limit ?? 100), 500);
+    const rows = all.length > limit ? all.slice(-limit) : all;
+    const truncated = all.length > limit;
     return toolOut({
       count: rows.length,
+      total: all.length,
+      truncated,
+      ...(truncated ? { hint: `共 ${all.length} 条决策，只返回了最近 ${rows.length} 条；要更早的传 since=${rows[0].at?.slice(0, 10)} 或调大 limit` } : {}),
       decisions: rows.map((r) => ({
         at: r.at, text: r.text,
         provenance: { sessionId: r.sessionId, source: r.source, title: r.title, msg: r.seq },
@@ -247,26 +320,35 @@ export function buildServer(get: () => ServeCtx, select?: (p: string) => Promise
 
   server.registerTool('get_file_history', {
     title: '文件讨论史',
-    description: '某文件路径被哪些会话讨论过（跨 agent）',
-    inputSchema: { file_path: z.string(), ...zProject },
-  }, guard(async (args: { file_path: string }) => {
+    description: '某个文件被哪些会话改过 / 读过 / 提到过（跨 agent）。何时用：接手一个文件想知道上次为什么这么改、动它之前先看有没有历史约定、排查某段代码的来历。file_path 传项目内相对路径、绝对路径或光文件名都行（光文件名按文件名匹配，结果里的 matchedPath 是实际对上的路径）。access：edit=工具改过（最可信）> read=工具只读过 > mention=正文提到 > text=仅全文匹配。aroundMsg 是第一次动它的消息序号，可直接作 get_session_detail 的 start_msg 跳到现场。同一对话的分叉副本已折并为一条（其余在 alsoIn）',
+    inputSchema: { file_path: z.string(), limit: z.number().optional().describe('最多返回条数（默认 20，上限 100）'), ...zProject },
+  }, guard(async (args: { file_path: string; limit?: number }) => {
     const { root, cfg, db, project } = get();
-    const asm = assembleScope({ root, cfg, includeAuto: true });
-    const hits = searchSessions(db, { project, query: `"${args.file_path.replace(/\\/g, '/')}"`, limit: 20, extraWhere: asm.where });
+    // [recall 1202] 结构化索引（工具调用 + 正文提及）∪ 全文检索，谱系折叠；实现在 search-svc/file-history.ts（CLI 共用）
+    const r = fileHistory(db, { root, cfg, project, filePath: args.file_path, limit: args.limit });
+    // [recall 1202] 顺带该文件最近 10 次提交（现场问 git；失败/超时只影响这一段）
+    const commits = await commitsForFile(root, cfg, r.query.path, 10).catch((e: unknown) => ({ available: false as const, reason: `git 关联失败：${(e as Error).message}` }));
     return toolOut({
-      file: args.file_path,
-      count: hits.length,
-      sessions: hits.map((h) => ({ ...sessionBrief(db, h.sessionId), snippet: h.snippet, provenance: { ...sessionBrief(db, h.sessionId), msg: h.seq } })),
+      file: r.file,
+      query: r.query,
+      count: r.entries.length,
+      total: r.total,
+      sessions: r.entries.map((e) => ({
+        ...e,
+        provenance: { sessionId: e.sessionId, source: e.source, title: e.title, msg: e.aroundMsg },
+      })),
+      commits,
+      hint: fileHistoryHint(r),
     });
   }));
 
   server.registerTool('get_unresolved', {
     title: '未决问题',
-    description: '会话中提出但（启发式判定）未解决的问题',
-    inputSchema: { limit: z.number().optional(), ...zProject },
-  }, guard(async (args: { limit?: number }) => {
+    description: '会话中提出但（启发式判定）未解决的问题。默认只返回最近 14 天内提出的——未决从不自动关闭，老问题没被再问起就该淡出（max_age_days: 0 看全部）',
+    inputSchema: { limit: z.number().optional(), max_age_days: z.number().optional().describe('只要这么多天内提出的未决问题（默认 14；传 0 不限时间）'), ...zProject },
+  }, guard(async (args: { limit?: number; max_age_days?: number }) => {
     const { db, project } = get();
-    const rows = listUnresolved(db, project, args.limit ?? 20);
+    const rows = listUnresolved(db, project, args.limit ?? 20, { maxAgeDays: args.max_age_days });
     return toolOut({ count: rows.length, unresolved: rows.map((r) => ({ q: r.q, at: r.at, provenance: sessionBrief(db, r.sessionId) })) });
   }));
 
@@ -340,18 +422,43 @@ export function buildServer(get: () => ServeCtx, select?: (p: string) => Promise
 
   server.registerTool('save_note', {
     title: '写入结论笔记',
-    description: '把结论/备忘写入项目记忆（source=note，origin=manual，立即确认并提取）。笔记中的决策句式会直接进入决策库',
+    description: '把结论/备忘写入项目记忆（source=note，origin=manual，立即确认并提取）。笔记中的决策句式会直接进入决策库。旧笔记已过时（如"分支未合并"后来合并了）时传 supersedes：旧笔记从各检索出口默认消失',
     inputSchema: {
       title: z.string().min(2),
       content: z.string().min(4),
       tags: z.array(z.string()).optional(),
-      ...zProject,
+      supersedes: z.string().optional().describe('被本笔记取代的旧笔记 ID（支持前缀，须是笔记）。各检索出口默认不再返回旧笔记，并标注"已被本笔记取代"；删掉本笔记即可恢复'),
+      project: z.string().refine(p => path.isAbsolute(p), '请传项目绝对路径').optional().describe('笔记所属项目的绝对根路径。注册表推断或跨项目切换后须明确指定。'),
     },
-  }, guard(async (args: { title: string; content: string; tags?: string[] }) => {
-    const { db, project } = get();
-    const id = createNoteSession(db, { projectId: project, title: args.title, content: args.content, tags: args.tags });
-    insertScopeLog(db, 'note', { id, title: args.title }, 'mcp:save_note');
-    return toolOut({ ok: true, sessionId: id, source: 'note', state: 'confirmed', note: '笔记已可被 search / get_decisions / export 检索；可由用户以 srelay forget 移除' });
+  }, guard(async (args: { title: string; content: string; tags?: string[]; supersedes?: string; project?: string }) => {
+    const { db, project, root, via } = get();
+    // 注册表推断和前一次调用切换的根都不代表本次写入意图。并发切根时也不能写错库。
+    if (args.project ? path.resolve(args.project) !== path.resolve(root) : via === 'registry' || via === 'project') {
+      return toolOut({ ok: false, reason: '请核对笔记目标并显式传入 project 项目根路径后重试', root, project });
+    }
+    // [staleness 1209] 先校验再建笔记：目标不合法时库里不多出半条笔记
+    let supersedes: string | undefined;
+    if (args.supersedes) {
+      const old = findSessionByPrefix(db, args.supersedes, project) ?? getSession(db, args.supersedes);
+      if (!old) return toolOut({ ok: false, reason: `未找到要被取代的笔记：${args.supersedes}` });
+      const reason = checkSupersede(db, old.id, null, { noteOnly: true });
+      if (reason) return toolOut({ ok: false, reason });
+      supersedes = old.id;
+    }
+    const id = db.transaction(() => {
+      const id = createNoteSession(db, { projectId: project, title: args.title, content: args.content, tags: args.tags, root, supersedes });
+      insertScopeLog(db, 'note', { id, title: args.title, root, project, cwd: process.cwd(),
+        via: args.project ? 'project' : via ?? 'unknown', ...(supersedes ? { supersedes } : {}) }, 'mcp:save_note');
+      return id;
+    })();
+    const superseded = supersedes ? supersededByMap(db, [supersedes]).get(supersedes) : undefined;
+    return toolOut({
+      ok: true, root, project, sessionId: id, source: 'note', state: 'confirmed',
+      ...(supersedes ? { superseded: { sessionId: supersedes, supersededAt: superseded?.supersededAt } } : {}),
+      note: superseded
+        ? `笔记已可被 search / get_decisions / export 检索；旧笔记 ${supersedes} 已被本笔记取代，默认不再出现在 search / list_sessions / get_decisions / 开场简报里。要恢复旧笔记：删除本笔记（srelay forget ${id}）`
+        : '笔记已可被 search / get_decisions / export 检索；可由用户以 srelay forget 移除',
+    });
   }));
 
   server.registerTool('export_handoff', {
@@ -415,23 +522,35 @@ export function buildServer(get: () => ServeCtx, select?: (p: string) => Promise
 
   server.registerTool('link_sessions', {
     title: '建立会话关联',
-    description: '把两个会话建立关联（continues=延续 / related=相关 / pinned=挂载），供 get_linked_sessions 与跨会话追溯',
+    description: '把两个会话建立关联（continues=延续 / related=相关 / pinned=挂载），供 get_linked_sessions 与跨会话追溯。kind=supersedes 表示"新会话的结论取代旧会话"（需用户确认）：被取代的会话从各检索出口默认消失，带 supersededBy 可回看',
     inputSchema: {
-      session_id: z.string().describe('会话 ID（支持前缀）'),
+      session_id: z.string().describe('会话 ID（支持前缀）；kind=supersedes 时是"新会话"'),
       linked_ids: z.array(z.string()).min(1),
-      kind: z.enum(['continues', 'related', 'pinned']).optional().default('related'),
+      kind: z.enum(['continues', 'related', 'pinned', 'supersedes']).optional().default('related').describe('supersedes=本会话取代 linked_ids（它们过时了）；其余为普通关联'),
       ...zProject,
     },
-  }, guard(async (args: { session_id: string; linked_ids: string[]; kind?: 'continues' | 'related' | 'pinned' }) => {
+  }, guard(async (args: { session_id: string; linked_ids: string[]; kind?: LinkKind; project?: string }) => {
     const { db, project } = get();
     const a = findSessionByPrefix(db, args.session_id, project) ?? getSession(db, args.session_id);
     if (!a) return toolOut({ ok: false, reason: '未找到主会话' });
     const resolved: string[] = []; const missed: string[] = [];
+    const rejected: Array<{ id: string; reason: string }> = [];
     for (const p of args.linked_ids) {
       const b = findSessionByPrefix(db, p, project) ?? getSession(db, p);
-      if (b) { addSessionLink(db, a.id, b.id, args.kind ?? 'related'); resolved.push(b.id); } else missed.push(p);
+      if (!b) { missed.push(p); continue; }
+      // [staleness 1209] supersedes 有读侧后果，逐条过校验并把原因带回给调用方
+      if (args.kind === 'supersedes') {
+        const r = supersedeSession(db, a.id, b.id);
+        if (!r.ok) { rejected.push({ id: b.id, reason: r.reason ?? '无法取代' }); continue; }
+      } else {
+        addSessionLink(db, a.id, b.id, args.kind ?? 'related');
+      }
+      resolved.push(b.id);
     }
-    return toolOut({ ok: missed.length === 0, sessionId: a.id, linked: resolved, missed, kind: args.kind ?? 'related' });
+    return toolOut({
+      ok: missed.length === 0 && rejected.length === 0, sessionId: a.id, linked: resolved, missed, kind: args.kind ?? 'related',
+      ...(rejected.length > 0 ? { rejected } : {}),
+    });
   }));
 
   server.registerTool('get_linked_sessions', {
@@ -503,6 +622,7 @@ class RootHolder {
 
   /** 显式选中（project 参数 / roots 单根 / 注册表单存活共用）：验证 → 打开 → 记住 */
   async adopt(root: string, via: 'roots' | 'registry' | 'project'): Promise<boolean> {
+    if (via !== 'project' && this.cur) return false; // 延迟到达的 roots/registry 不得覆盖显式选择
     const abs = path.resolve(root);
     if (this.cur && path.resolve(this.cur.root) === abs) return true; // 同根重复选择 → 短路（避免重复开库句柄）
     if (!fs.existsSync(relayDir(abs))) {
@@ -510,13 +630,17 @@ class RootHolder {
       return false;
     }
     try {
-      if (this.maySpawn) { const { ensureDaemon } = await import('../cli/ui.js'); ensureDaemon(abs); }
+      if (this.maySpawn) {
+        const { ensureDaemon } = await import('../cli/ui.js');
+        if (via !== 'project' && this.cur) return false;
+        ensureDaemon(abs);
+      }
       const cfg = loadConfig(abs);
       const db = openExisting(dbFile(abs));
       // [fork 0922] 换根先关旧句柄——原实现直接覆盖 this.cur，旧 better-sqlite3 连接泄漏，
       // 且被持有的 relay.sqlite 会让 forget/rebuild 的文件操作报 EBUSY
       try { this.cur?.db?.close(); } catch { /* 已关 */ }
-      this.cur = { root: abs, db, cfg, project: cfg.identity.project_id ?? abs };
+      this.cur = { root: abs, db, cfg, via, project: cfg.identity.project_id ?? abs };
       if (via === 'project') this.tried.project = abs; else this.tried[via] = abs;
       if (this.maySpawn) touchRegistry(abs);
       return true;
@@ -600,7 +724,7 @@ export async function runServe(): Promise<void> {
   const envRoot = process.env.SRELAY_PROJECT_ROOT;
   if (envRoot) {
     const r = findRelayRoot(envRoot) ?? envRoot;
-    try { ctx = await openRoot(r, maySpawn); tried.env = r; } catch (e) {
+    try { ctx = await openRoot(r, maySpawn); ctx.via = 'env'; tried.env = r; } catch (e) {
       process.stderr.write(`srelay serve: SRELAY_PROJECT_ROOT=${envRoot} 无法打开记忆库：${(e as Error).message}\n`);
       process.exit(1);
     }
@@ -609,7 +733,7 @@ export async function runServe(): Promise<void> {
   if (!ctx) {
     const r = findRelayRoot(process.cwd());
     if (r) {
-      try { ctx = await openRoot(r, maySpawn); tried.cwd = r; } catch (e) {
+      try { ctx = await openRoot(r, maySpawn); ctx.via = 'cwd'; tried.cwd = r; } catch (e) {
         process.stderr.write(`srelay serve: ${r} 记忆库打不开：${(e as Error).message}\n`);
         process.exit(1);
       }

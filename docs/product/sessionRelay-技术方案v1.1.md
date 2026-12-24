@@ -474,6 +474,8 @@ recency = exp(-Δdays/30)
 
 方针 §7.2 已含 Review #3 的两处增补（`origin_project` 列、`ux_messages_session_seq` 唯一索引）；本方案进一步需要的加法见 §十五（byte_offset / bad_lines / suspect / quarantine 目录 / hook 命令），全部为加法。
 
+**schema v6 增量（2026-12-02，[design-recall](../design-recall.md)）**：`sessions` 加 `parent_session_id TEXT` / `session_kind TEXT`（谱系，zcode `session.parent_id` + `task_type`）；新表 `session_files(session_id, path, basename, kind, op, first_seq, file_exists)`，主键 `(session_id, path, kind)`，`path` 列 NOCASE，索引 `path` / `basename`，外键 `ON DELETE CASCADE`。`createDb` 与 `openExisting` 共用同一个 `migrate()`；`source_files.cursor` 的 zcode 形态多一个 `toolRowid`（旧游标缺省按 0，首轮全量扫一遍工具调用）。一直空着的 `sessions.git_branch` 自 v6 起由 `ingestOne` 在新会话首次入库时写入。
+
 ### 7.3 连接与 pragma
 
 ```

@@ -172,7 +172,7 @@ export async function cmdDoctor(): Promise<void> {
       const entry = resolveTransformersEntry();
       checks.push(entry
         ? c('语义检索', 'ok', `已启用（${semanticModelOf(cfg)}）`)
-        : c('语义检索', 'err', '已启用但 transformers.js 缺失（检索已自动降级纯字面）', 'npm i --prefix ~/.sessionrelay/semantic @huggingface/transformers@3'));
+        : c('语义检索', 'err', '已启用但 transformers.js 缺失（检索已自动降级纯字面）', 'npm i --prefix ~/.sessionrelay-semantic @huggingface/transformers@3'));
     } else {
       checks.push(c('语义检索', 'warn', '未启用（可选增强：换词查询也能命中，srelay semantic enable）'));
     }

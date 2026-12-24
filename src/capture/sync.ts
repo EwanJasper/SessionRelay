@@ -1,13 +1,15 @@
 // 捕获同步引擎（技术方案 §5.1 / 改进方案 改动1 注册表化 + 改动3 compaction 警告）
 import { createDb, upsertCapturedSession, insertMessage, rollbackSession,
-         bumpMessageCount, getCursor, recordCursor, loadTombstones } from '../store/db.js';
+         bumpMessageCount, getCursor, recordCursor, loadTombstones, upsertSessionToolFiles } from '../store/db.js';
 import type { DB } from '../store/db.js';
 import type { RelayConfig } from '../shared/config.js';
-import { projectIdOf, dbFile } from '../shared/paths.js';
+import { projectIdOf, dbFile, sessionIdOf } from '../shared/paths.js';
 import { loadIgnoreRules, isSessionBlocked } from './ignore.js';
 import { ensureRegistered, get, adapterConfig, list } from '../adapters/registry.js';
 import type { DiscoveredSession } from '../adapters/types.js';
 import type { StatsCounter } from '../core/stats/counter.js';
+import { gitEnabled } from '../shared/config.js';
+import { currentBranch } from '../core/git/bridge.js';
 
 export interface SyncStats {
   mode: string;
@@ -76,6 +78,9 @@ export async function runSync(opts: SyncOptions): Promise<SyncStats> {
   const backfillCutoffMs = opts.backfillDays
     ? (opts.now ?? new Date()).getTime() - opts.backfillDays * 86400_000
     : -Infinity;
+  // [recall 1202] 当前分支：新会话第一次入库时记一次（git 桥关着 / 不是仓库 → null），整轮最多问 git 一次
+  let branchPromise: Promise<string | null> | null = null;
+  const branch = gitEnabled(cfg) ? () => (branchPromise ??= currentBranch(root)) : undefined;
 
   try {
     for (const source of cfg.capture.sources) {
@@ -114,7 +119,7 @@ export async function runSync(opts: SyncOptions): Promise<SyncStats> {
           : (ds.mtimeMs !== undefined ? `${ds.mtimeMs}:${ds.sizeBytes}` : undefined);
         if (sig !== undefined && syncWatermark.get(wmKey) === sig && knownSessions.has(wmKey)) continue;
 
-        await ingestOne(db, ds, { mode, projectId, cfg, result, stats: opts.stats, ignoreRules, tombstones, source, aConfig });
+        await ingestOne(db, ds, { mode, projectId, cfg, result, stats: opts.stats, ignoreRules, tombstones, source, aConfig, root, branch });
         if (sig !== undefined) syncWatermark.set(wmKey, sig);
       }
     }
@@ -166,15 +171,33 @@ export async function captureSessions(opts: {
     }
     const adapter = get(ds.source);
     if (!adapter) { result.warnings.push(`未知源：${ds.source}`); continue; }
-    await ingestOne(opts.db, ds, { mode: 'full', projectId, cfg, result, stats: opts.stats, ignoreRules, tombstones, source: ds.source, aConfig: adapterConfig(cfg, ds.source), origin: 'manual' });
+    await ingestOne(opts.db, ds, { mode: 'full', projectId, cfg, result, stats: opts.stats, ignoreRules, tombstones, source: ds.source, aConfig: adapterConfig(cfg, ds.source), origin: 'manual', root: opts.projectRoot,
+      branch: gitEnabled(cfg) ? () => currentBranch(opts.projectRoot) : undefined });
   }
   return result;
+}
+
+/**
+ * [recall 1202] 写事务重试。两个写进程撞车（守护的 30 秒周期 + 手动 `srelay sync`，后者还会顺手把守护拉起来）
+ * 时 SQLite 抛 SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT；busy_timeout 管不到后者（读快照过期必须立刻报错）。
+ * 此前 `srelay sync` 因此整个命令崩掉（实测）。短退避重试几轮即可——事务整体重跑，幂等。
+ */
+export async function writeTx<T>(run: () => T, attempts = 8, sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return run();
+    } catch (e) {
+      const code = (e as { code?: string }).code;
+      if (i >= attempts || (code !== 'SQLITE_BUSY' && code !== 'SQLITE_BUSY_SNAPSHOT')) throw e;
+      await sleep(30 * (i + 1));
+    }
+  }
 }
 
 async function ingestOne(
   db: DB,
   ds: DiscoveredSession,
-  ctx: { mode: string; projectId: string; cfg: RelayConfig; result: SyncStats; stats?: StatsCounter; ignoreRules: string[]; tombstones: Set<string>; source: string; aConfig: import("../adapters/types.js").AdapterConfig; origin?: 'auto' | 'manual' },
+  ctx: { mode: string; projectId: string; cfg: RelayConfig; result: SyncStats; stats?: StatsCounter; ignoreRules: string[]; tombstones: Set<string>; source: string; aConfig: import("../adapters/types.js").AdapterConfig; origin?: 'auto' | 'manual'; root: string; branch?: () => Promise<string | null> },
 ): Promise<void> {
   const adapter = get(ds.source);
   if (!adapter) return;
@@ -222,7 +245,12 @@ async function ingestOne(
     return;
   }
 
-  db.transaction(() => {
+  // [recall 1202] 新会话第一次入库时记下当前分支（每轮同步最多问一次 git，由 runSync 惰性缓存）；
+  // 已在库里的会话不动——历史会话是在哪条分支上做的，不靠"现在的分支"去猜
+  const known = db.prepare('SELECT 1 FROM sessions WHERE source = ? AND source_session_id = ?').get(ds.source, ds.sourceSessionId);
+  const gitBranch = !known && ctx.branch ? await ctx.branch() : undefined;
+
+  await writeTx(() => db.transaction(() => {
     const up = upsertCapturedSession(db, {
       source: ds.source,
       sourceSessionId: ds.sourceSessionId,
@@ -233,6 +261,10 @@ async function ingestOne(
       sourceFile: ds.sourceFile,
       // [fork 0924] 适配器的来源提示（如 zcode 工作流子代理→workflow）优先于默认 auto
       origin: ds.originHint ?? ctx.origin,
+      // [recall 1202] 谱系：父会话 id 是确定性的（源身份哈希），父行还没入库也能先记下，检索归组不依赖父行存在
+      parentSessionId: ds.lineage?.parentSourceSessionId ? sessionIdOf(ds.source, ds.lineage.parentSourceSessionId) : undefined,
+      sessionKind: ds.lineage?.kind,
+      gitBranch,
     });
     if (up.isNew) ctx.result.newSessions++;
 
@@ -252,6 +284,9 @@ async function ingestOne(
       for (const m of read.messages) inserted += insertMessage(db, { sessionId: up.id, role: m.role, content: m.content, seqNum: m.seqNum, createdAt: m.createdAt });
       if (inserted > 0) bumpMessageCount(db, up.id, inserted);
       ctx.result.newMessages += inserted;
+      // [recall 1202] 工具实际读写过的文件 → session_files(kind='tool')。只在 full 模式记：
+      // meta 模式承诺"不存正文"，文件路径同样可能是敏感信息，不往里加。
+      if (read.toolFiles && read.toolFiles.length > 0) upsertSessionToolFiles(db, up.id, read.toolFiles, ctx.root);
     } else {
       bumpMessageCount(db, up.id, read.messages.length);
       ctx.result.newMessages += read.messages.length;
@@ -261,5 +296,5 @@ async function ingestOne(
       badLines: read.badLines,
       suspect: read.badLines > 50,
     });
-  })();
+  })());
 }

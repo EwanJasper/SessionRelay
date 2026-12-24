@@ -46,7 +46,7 @@ export async function runRebuild(opts: { root: string; cfg: RelayConfig; force?:
         const row = fresh.prepare('SELECT cleanup_at FROM sessions WHERE id = ?').get(id) as { cleanup_at: string | null } | undefined;
         if (row?.cleanup_at) continue; // 已归档，保持归档状态
         markPending(fresh, id, nowIso);
-        confirmSession(fresh, id, nowIso);
+        confirmSession(fresh, id, nowIso, { root: opts.root });
       }
     }
 

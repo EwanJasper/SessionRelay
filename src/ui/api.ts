@@ -7,7 +7,7 @@ import { loadConfig } from '../shared/config.js';
 import { dbFile, projectIdOf, relayDir } from '../shared/paths.js';
 import {
   openReadonly, openExisting, countsByState, countsBySource, projectSummary, growthByDay,
-  listSessions, getSession, getSessionFull, getMessageRange, searchInSession,
+  listSessions, getSession, getSessionFull, getMessageRange, messageBounds, searchInSession,
   listDecisions, listUnresolved, type DB,
 } from '../store/db.js';
 import { searchSessions } from '../search-svc/engine.js';
@@ -141,7 +141,8 @@ export function uiSessions(root: string, opts: { state?: string; source?: string
   const pid = projectIdOf(c.root);
   const db = connOf(c.root);
   if (opts.q && opts.q.trim()) {
-    const hits = searchSessions(db, { project: pid, query: opts.q.trim(), limit: 50 });
+    // [staleness 1209] 已被取代的旧笔记不进检索（与会话列表的默认口径一致）
+    const hits = searchSessions(db, { project: pid, query: opts.q.trim(), limit: 50, hideSuperseded: true });
     const rows: UiSessionRow[] = [];
     for (const h of hits) {
       const s = getSession(db, h.sessionId);
@@ -201,15 +202,23 @@ export function uiSessionMessages(root: string, id: string, from?: number) {
   const db = connOf(c.root);
   const s = getSession(db, id);
   if (!s) throw new SessionNotFound(id);
-  const maxSeq = Math.max(s.message_count, 0);
-  const f = Math.min(Math.max(1, from ?? 1), Math.max(1, maxSeq - MSG_PAGE + 1));
-  const to = Math.min(maxSeq, f + MSG_PAGE - 1);
+  // 按记录数分页，跳号只影响显示的序号，不产生空白页。
+  const { first, last: maxSeq } = messageBounds(db, id);
+  const { n, preceding } = db.prepare(`SELECT COUNT(*) n, COUNT(CASE WHEN seq_num < ? THEN 1 END) preceding
+    FROM messages WHERE session_id=?`).get(from ?? first, id) as { n: number; preceding: number };
+  const offset = Math.floor(Math.min(preceding, Math.max(0, n - 1)) / MSG_PAGE) * MSG_PAGE;
+  const seqs = db.prepare('SELECT seq_num FROM messages WHERE session_id=? ORDER BY seq_num LIMIT ? OFFSET ?')
+    .pluck().all(id, MSG_PAGE, offset) as number[];
+  const f = seqs[0] ?? first;
+  const to = seqs.at(-1) ?? maxSeq;
   const msgs = getMessageRange(db, id, f, to).map((m) => ({
     seq: m.seq_num, role: m.role, at: m.created_at,
     content: m.content.length > MSG_CAP ? m.content.slice(0, MSG_CAP) : m.content,
     truncated: m.content.length > MSG_CAP, fullLen: m.content.length,
   }));
-  return { from: f, to, maxSeq, page: Math.floor((f - 1) / MSG_PAGE) + 1, pages: Math.max(1, Math.ceil(maxSeq / MSG_PAGE)), msgs };
+  const previous = offset ? db.prepare('SELECT seq_num FROM messages WHERE session_id=? AND seq_num<? ORDER BY seq_num DESC LIMIT 1')
+    .pluck().get(id, f) as number : first;
+  return { from: f, to, maxSeq, previous, total: n, page: offset / MSG_PAGE + 1, pages: Math.max(1, Math.ceil(n / MSG_PAGE)), msgs };
 }
 
 export function uiSessionSearch(root: string, id: string, q: string) {

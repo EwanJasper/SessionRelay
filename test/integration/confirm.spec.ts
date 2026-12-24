@@ -83,9 +83,30 @@ describe('P2 · confirmed 副作用（提取 + summary_rule + meta_text）', () 
     insertMessage(db, { sessionId: 's3', role: 'user', content: '限流策略还没定，要不要下期再说？', seqNum: 3, createdAt: '2026-08-22T08:10:00Z' });
     db.prepare('UPDATE sessions SET last_event_at = ? WHERE id = ?').run('2026-08-22T08:10:00Z', 's3');
     confirmSession(db, 's3', '2026-08-22T09:00:00Z');
-    const un = listUnresolved(db, PID);
+    // 这条测的是"哪些问题被标为未决"，与新旧无关——消息时间是固定的 2026-08，显式关掉 14 天淡出（淡出见下一条）
+    const un = listUnresolved(db, PID, 20, { maxAgeDays: 0 });
     expect(un.length).toBeGreaterThanOrEqual(1);
     expect(un.some(u => u.q.includes('限流'))).toBe(true);
+    db.close();
+  });
+
+  it('[staleness 1209] 未决问题 14 天淡出：老问题默认不出现，maxAgeDays: 0 才看全；最近问的在前', () => {
+    const db = createDb();
+    const iso = (daysAgo: number) => new Date(Date.now() - daysAgo * 86_400_000).toISOString();
+    // 长活会话：40 天前开的头，今天还在问——此前按"会话创建时间"排，今天的问题排在最后被 limit 截掉
+    insertSession(db, { id: 's4', source: 'claude-code', sourceSessionId: 'x4', projectId: PID, createdAt: iso(40), title: '长活会话' });
+    insertMessage(db, { sessionId: 's4', role: 'user', content: '老问题：缓存方案还没定，要不要下期再说？', seqNum: 1, createdAt: iso(40) });
+    insertMessage(db, { sessionId: 's4', role: 'assistant', content: '先放着。', seqNum: 2, createdAt: iso(40) });
+    insertMessage(db, { sessionId: 's4', role: 'user', content: '新问题：限流策略还没定，要不要下期再说？', seqNum: 3, createdAt: iso(2) });
+    insertMessage(db, { sessionId: 's4', role: 'assistant', content: '回头再说。', seqNum: 4, createdAt: iso(2) });
+    db.prepare('UPDATE sessions SET last_event_at = ? WHERE id = ?').run(iso(2), 's4');
+    confirmSession(db, 's4', iso(1));
+    const fresh = listUnresolved(db, PID);
+    expect(fresh.some(u => u.q.includes('新问题'))).toBe(true);
+    expect(fresh.some(u => u.q.includes('老问题'))).toBe(false);
+    const all = listUnresolved(db, PID, 20, { maxAgeDays: 0 });
+    expect(all).toHaveLength(2);
+    expect(all[0].q).toContain('新问题');
     db.close();
   });
 });

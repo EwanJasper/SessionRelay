@@ -160,6 +160,10 @@ describe('serve 根解析信号链（design-serve-resolve）', () => {
     const c = await startServe({ cwd: EMPTY });
     clients.push(c);
     expect((await callResolved(c)).project).toBe(a.pid);
+    const note = { title: '注册表目标测试', content: '核对写入项目' };
+    expect(parse(await c.callTool({ name: 'save_note', arguments: note }))).toMatchObject({ ok: false, root: a.dir });
+    expect(parse(await c.callTool({ name: 'save_note', arguments: { ...note, project: a.dir } })))
+      .toMatchObject({ ok: true, root: a.dir, project: a.pid });
   }, 30000);
 
   it('R5 多个存活候选：指导载荷 → project 参数选择 → 连接记住 → 可再切换', async () => {
@@ -218,6 +222,8 @@ describe('serve 根解析信号链（design-serve-resolve）', () => {
     clients.push(c);
     expect((await callResolved(c)).project).toBe(a.pid);
     expect((parse(await c.callTool({ name: 'get_stats', arguments: { project: b.dir } }))).project).toBe(b.pid);
+    expect(parse(await c.callTool({ name: 'save_note', arguments: { title: '跨项目', content: '不要隐式写入' } })))
+      .toMatchObject({ ok: false, root: b.dir });
     // 切回 A（session 前缀解析随 project 走，design §6）
     expect((parse(await c.callTool({ name: 'get_stats', arguments: { project: a.dir } }))).project).toBe(a.pid);
   }, 30000);

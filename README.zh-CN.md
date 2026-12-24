@@ -130,6 +130,7 @@ stateDiagram-v2
 ### 🔍 中文检索
 - jieba 分词 + FTS5 双索引（正文 + 元数据），AND 覆盖度语义，OR 兜底
 - **语义检索（可选）**：`srelay semantic enable` 一键开启——换一种说法也能命中（"登录"↔"认证"、"很卡"↔"性能"），本地 CPU 推理（bge-small-zh），字面命中优先、语义只做补充，未启用时行为与纯字面检索完全一致
+- **召回可信**（[design-recall](docs/design-recall.md)）：分叉出来的副本会话折并成一条（其余挂在 `alsoIn`）；系统注入的消息（TodoWrite 提醒、工具回显、git 快照）在提取、向量、"只看用户提问"时统一跳过；`get_file_history` 按 agent **实际工具调用**回答"谁改过 / 读过 / 提到过这个文件"（改过 > 读过 > 提到，带可跳转的消息序号）；`get_session_detail(include_code:true)` 附带会话动过的文件和时间窗内的提交，提交带可信度（`mentioned` > `files` > `window`），查询时现问 git（不走 shell、8 秒超时，`git.enabled` 可关）。升级后跑一次 `srelay sync && srelay reextract --vectors`
 - jieba 分词 + SQLite FTS5 双索引（六条中文验收用例门禁）
 - 会话级 AND 覆盖 + OR 兜底：连写词拆分（"认证方案"→ 认证+方案）、短语精确匹配（`"按月分区"`）
 - 每条结果**强制携带出处块**（会话 ID / 来源 agent / 日期 / 消息序号 / 摘要片段）
@@ -143,12 +144,12 @@ stateDiagram-v2
 | 工具 | 回答的问题 |
 | ---- | ---------- |
 | `search_sessions` | "我们之前讨论过 X 吗？"（中文全文 + 元数据过滤） |
-| `get_session_detail` | "那场讨论具体聊了什么？"（完整消息，支持范围） |
+| `get_session_detail` | "那场讨论具体聊了什么？"（完整消息，支持范围；`include_code` 附带动过的文件 + 提交） |
 | `list_sessions` | "这个项目都聊过哪些话题？" |
-| `get_decisions` | "为什么决定用 X 而不是 Y？"（全部已确认决策，带出处） |
-| `get_file_history` | "这个文件为什么这么写？"（跨会话文件讨论史） |
+| `get_decisions` | "为什么决定用 X 而不是 Y？"（已确认决策，去重，带出处） |
+| `get_file_history` | "这个文件谁改过 / 读过 / 提到过？"（工具调用索引 + 正文，按谱系折并，附最近提交） |
 | `suggest_related_sessions` | "还有哪些讨论和这个相关？"（算法发现的同主题会话，可解释理由） |
-| `get_unresolved` | "还有什么没定的？"（未决问题清单） |
+| `get_unresolved` | "还有什么没定的？"（近 14 天的未决问题；`max_age_days: 0` 看全部） |
 | `get_stats` | "记忆库什么状态？"（会话数/来源分布/体积） |
 | `set_scope` | 检索边界逃生口 |
 
@@ -160,11 +161,11 @@ stateDiagram-v2
 | 工具 | 能力 | 安全边界 |
 | ---- | ---- | -------- |
 | `annotate_session` | 给会话打标签 / 写人工摘要 | 只改元数据，不改写对话 |
-| `save_note` | AI 把结论写成笔记（决策句式直接入决策库） | source=note，可识别可审计 |
+| `save_note` | AI 把结论写成笔记（决策句式直接入决策库）；`supersedes` 让过时的旧笔记让位 | source=note，可识别可审计；取代可撤销（删掉新笔记即可） |
 | `export_handoff` | 生成 .hop 交接包 | 只读导出 |
 | `import_handoff` | 导入交接包（sha256 校验 + 归化） | **默认隔离模式**（正文待放行） |
 | `release_quarantine` | 放行隔离会话正文 | 需显式调用 |
-| `link_sessions` | 建立会话关联（continues/related/pinned） | 关联可查可撤销 |
+| `link_sessions` | 建立会话关联（continues/related/pinned/supersedes） | 关联可查可撤销 |
 | `get_linked_sessions` | 双向查询会话关联（出边/入边） | 只读 |
 
 </details>
@@ -353,10 +354,10 @@ claude mcp add sessionrelay --scope user -- srelay serve
 | 工具 | AI 从此能回答 |
 | ---- | ------------- |
 | `search_sessions` | "我们之前讨论过 X 吗？"（中文全文 + 元数据过滤） |
-| `get_session_detail` | "那场讨论具体聊了什么？"（可按角色过滤、分页、截断） |
+| `get_session_detail` | "那场讨论具体聊了什么？"（可按角色过滤、分页、截断；`include_code` 附带动过的文件 + 提交） |
 | `list_sessions` | "这个项目都聊过哪些话题？" |
-| `get_decisions` | "为什么决定用 X 而不是 Y？"（全部已确认决策，带出处） |
-| `get_file_history` | "这个文件为什么这么写？"（跨会话文件讨论史） |
+| `get_decisions` | "为什么决定用 X 而不是 Y？"（已确认决策，去重，带出处） |
+| `get_file_history` | "这个文件谁改过 / 读过 / 提到过？"（工具调用索引 + 正文，按谱系折并，附最近提交） |
 | `suggest_related_sessions` | "还有哪些讨论和这个相关？"（算法发现，可解释理由） |
 | `get_unresolved` | "还有什么没定的？"（未决问题清单） |
 | `get_stats` | "记忆库什么状态？"（会话数/来源/体积） |
@@ -370,7 +371,7 @@ claude mcp add sessionrelay --scope user -- srelay serve
 | 工具 | 能力 | 安全边界 |
 | ---- | ---- | -------- |
 | `annotate_session` | 给会话打标签 / 写摘要 | 只改元数据，不改写对话 |
-| `save_note` | AI 把结论写成笔记 | source=note，可识别可审计 |
+| `save_note` | AI 把结论写成笔记（`supersedes` 可取代过时笔记） | source=note，可识别可审计 |
 | `export_handoff` | 生成 .hop 交接包 | 只读导出 |
 | `import_handoff` | 导入交接包 | **默认隔离模式** |
 | `release_quarantine` | 放行隔离正文 | 需显式调用 |
@@ -381,7 +382,8 @@ claude mcp add sessionrelay --scope user -- srelay serve
 
 ### 上下文安全（AI 不会"吃太多"）
 
-- `get_session_detail` 默认最多 20 条 × 1000 字 ≈ 20KB，硬顶 50KB
+- `get_session_detail` 默认最多 20 条 × 1000 字 ≈ 20KB，硬顶 50KB；系统注入消息不占这 20 条的名额
+- `include_code` 最多带 40 个文件 + 10 条提交（`code_limit` 上限 100）；提交被截断时 hint 写明各可信度档被截掉多少
 - 超出时返回 `truncated: true` + 行动建议（`role="user"` 只看提问 / `get_decisions()` 直接拿结论 / 翻页）
 - 要更多需显式传参——默认安全，不信任 AI 自觉
 

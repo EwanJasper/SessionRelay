@@ -163,7 +163,7 @@ export async function cmdInit(opts: { backfill?: string; yes?: boolean; installS
   } else {
     const s = await runSync({ projectRoot: root, config: cfg, backfillDays: backfill });
     const db = openExisting(dbFile(root));
-    runJudge(db, { projectId: cfg.identity.project_id!, now: new Date(), idleMin: cfg.capture.idle_threshold_min, cooldownH: cfg.capture.cooldown_hours });
+    runJudge(db, { projectId: cfg.identity.project_id!, now: new Date(), idleMin: cfg.capture.idle_threshold_min, cooldownH: cfg.capture.cooldown_hours, root });
     stats.increment('backfill_done');
     console.log(pc.green('✓') + ` 回填最近 ${backfill} 天：发现 ${s.discovered} 会话 · 新入库 ${s.newSessions} · 消息 ${s.newMessages}${s.blocked ? pc.yellow(` · ignore 拦截 ${s.blocked}`) : ''}`);
     const counts = countsByState(db, cfg.identity.project_id!);

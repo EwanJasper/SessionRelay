@@ -25,6 +25,7 @@ export function resetConn(): void {
   if (cachedConn) { try { cachedConn.close(); } catch { /* 忽略 */ } }
   cachedConn = null;
   cachedPath = null;
+  lineageCols = { path: null, parent: false, taskType: false };
 }
 
 // [fork 0922] discover 结果缓存：源库未被写入（文件 mtime 未变）时直接复用上一轮结果，
@@ -34,6 +35,26 @@ export function resetConn(): void {
 // 会话列表并错误入库（0922 晚实测污染：music 42→559、novel 15→495）。
 const discoverCache = new Map<string, { mtimeMs: number; rows: DiscoveredSession[] }>();
 
+// [recall 1202] 谱系两列（session.parent_id / task_type）是 ZCode 后来才有的：旧库和测试夹具里没有。
+// 按连接缓存一次 PRAGMA 结果，SELECT 只带存在的列——顺带作为 schema 漂移的软防护。
+// 实测一个项目 224 个会话里 200 个带 parent_id（fork 37 / side chat 6 / 子代理 43 / 工作流 114），
+// 不读它，副本就被当成全新会话整份入库，检索里同一句话出现 5-8 遍。
+let lineageCols: { path: string | null; parent: boolean; taskType: boolean } = { path: null, parent: false, taskType: false };
+
+function lineageColumns(dbPath: string): { parent: boolean; taskType: boolean } {
+  if (lineageCols.path === dbPath) return lineageCols;
+  const z = getConn(dbPath);
+  try {
+    const cols = z.prepare('PRAGMA table_info(session)').all() as Array<{ name: string }>;
+    lineageCols = { path: dbPath, parent: cols.some((c) => c.name === 'parent_id'), taskType: cols.some((c) => c.name === 'task_type') };
+  } catch {
+    lineageCols = { path: dbPath, parent: false, taskType: false };
+  }
+  return lineageCols;
+}
+
+const SESSION_KINDS = new Set(['interactive', 'fork', 'selection_side_chat', 'subagent_child', 'workflow_child']);
+
 export function discover(projectRoot: string, dbPath: string): DiscoveredSession[] {
   if (!fs.existsSync(dbPath)) return [];
   const st = fs.statSync(dbPath);
@@ -42,22 +63,29 @@ export function discover(projectRoot: string, dbPath: string): DiscoveredSession
   if (hit && hit.mtimeMs === st.mtimeMs) return hit.rows;
   const z = getConn(dbPath);
   try {
+    const lc = lineageColumns(dbPath);
     const rows = z
-      .prepare('SELECT id, title, time_created, time_updated FROM session WHERE lower(directory) = lower(?)')
-      .all(path.resolve(projectRoot)) as Array<{ id: string; title: string; time_created: number; time_updated: number }>;
-    const out = rows.map((r) => ({
-      source: SOURCE_ID,
-      sourceSessionId: r.id,
-      sourceFile: `zcode:${r.id}`,
-      title: r.title,
-      createdAt: new Date(r.time_created).toISOString(),
-      updatedAt: new Date(r.time_updated).toISOString(),
-      sizeBytes: 0,
-      mtimeMs: r.time_updated,
-      // [fork 0924] 工作流子代理会话标注 origin=workflow：它们是施工日志不是项目会话，
-      // 决策提取/检索默认排除（mc整合包实测：88% 决策碎片来自它们）
-      originHint: /^workflow subagent/i.test(r.title ?? '') ? ('workflow' as const) : undefined,
-    }));
+      .prepare(`SELECT id, title, time_created, time_updated${lc.parent ? ', parent_id' : ''}${lc.taskType ? ', task_type' : ''} FROM session WHERE lower(directory) = lower(?)`)
+      .all(path.resolve(projectRoot)) as Array<{ id: string; title: string; time_created: number; time_updated: number; parent_id?: string | null; task_type?: string | null }>;
+    const out = rows.map((r) => {
+      const taskType = r.task_type ?? null;
+      const kind = taskType && SESSION_KINDS.has(taskType) ? (taskType as NonNullable<DiscoveredSession['lineage']>['kind']) : undefined;
+      return {
+        source: SOURCE_ID,
+        sourceSessionId: r.id,
+        sourceFile: `zcode:${r.id}`,
+        title: r.title,
+        createdAt: new Date(r.time_created).toISOString(),
+        updatedAt: new Date(r.time_updated).toISOString(),
+        sizeBytes: 0,
+        mtimeMs: r.time_updated,
+        // [fork 0924] 工作流子代理会话标注 origin=workflow：它们是施工日志不是项目会话，
+        // 决策提取/检索默认排除（mc整合包实测：88% 决策碎片来自它们）
+        // [recall 1202] task_type 可用时以它为准，标题正则退为兜底
+        originHint: taskType === 'workflow_child' || /^workflow subagent/i.test(r.title ?? '') ? ('workflow' as const) : undefined,
+        lineage: lc.parent || lc.taskType ? { parentSourceSessionId: r.parent_id ?? null, kind } : undefined,
+      };
+    });
     discoverCache.set(cacheKey, { mtimeMs: st.mtimeMs, rows: out });
     return out;
   } finally {
@@ -66,9 +94,10 @@ export function discover(projectRoot: string, dbPath: string): DiscoveredSession
 }
 
 export function readNew(ds: DiscoveredSession, dbPath: string, cursor: unknown): ReadResult {
-  const cur = (cursor ?? {}) as { rowid?: number };
+  const cur = (cursor ?? {}) as { rowid?: number; toolRowid?: number };
   if (!fs.existsSync(dbPath)) return { messages: [], badLines: 0, cursor: cur };
   const z = getConn(dbPath);
+  const toolFiles: NonNullable<ReadResult['toolFiles']> = [];
   try {
     z.pragma('busy_timeout = 3000');
     const rows = z
@@ -160,10 +189,51 @@ export function readNew(ds: DiscoveredSession, dbPath: string, cursor: unknown):
     const safeRowid = firstRecentEmpty !== null ? firstRecentEmpty - 1 : examined;
     const maxRowid = Math.max(cur.rowid ?? 0, rows.length > 0 ? safeRowid : cur.rowid ?? 0);
     const lastComp = compParts.length > 0 ? compParts[compParts.length - 1].time_created : (cursorObj.lastCompaction ?? 0);
-    return { messages, badLines: 0, cursor: { rowid: maxRowid, lastCompaction: lastComp } };
+    const toolRowid = readToolFiles(z, ds.sourceSessionId, cur.toolRowid ?? 0, toolFiles);
+    return { messages, badLines: 0, cursor: { rowid: maxRowid, lastCompaction: lastComp, toolRowid }, toolFiles };
   } finally {
     // 缓存连接，不关闭
   }
+}
+
+// ── [recall 1202] 工具调用里的文件（design-recall §4）──
+// "这个文件上次在哪个会话改的"此前只能靠正则从聊天文字里猜，开场白里的垃圾路径先把名额占满。
+// ZCode 把每次工具调用的入参存在 part(type='tool').state.input：Edit/Write/Read 用 file_path
+//（实测 19.4 万条工具调用全部带 input；Bash 只有 command，里面改的文件拿不到——已知局限）。
+// part.data 带完整工具输出（Read 一次几十 KB），所以只在 SQL 端取工具名和文件字段，不把 data 读进 JS。
+// 文件字段规则：Edit/Write 系 = 改过；其余带 file_path 的工具（Read、文档转换…）= 读过；
+// codegraph_node 的 file 多是光文件名，只有带目录的才记。
+// 独立游标 toolRowid：message 游标有"空正文宽限"会回停，工具 part 一落库入参就齐，不需要等。
+const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
+
+function readToolFiles(z: InstanceType<typeof Database>, sessionId: string, afterRowid: number, out: NonNullable<ReadResult['toolFiles']>): number {
+  const rows = z.prepare(`
+    SELECT p.rowid AS prowid,
+           json_extract(p.data, '$.tool') AS tool,
+           json_extract(p.data, '$.state.input.file_path') AS file_path,
+           json_extract(p.data, '$.state.input.notebook_path') AS notebook_path,
+           json_extract(p.data, '$.state.input.file') AS file,
+           m.sequence AS mseq, m.rowid AS mrowid
+    FROM part p JOIN message m ON m.id = p.message_id
+    WHERE p.session_id = ? AND p.rowid > ? AND json_valid(p.data) AND json_extract(p.data, '$.type') = 'tool'
+    ORDER BY p.rowid
+  `).all(sessionId, afterRowid) as Array<{ prowid: number; tool: string | null; file_path: string | null; notebook_path: string | null; file: string | null; mseq: number | null; mrowid: number }>;
+  let max = afterRowid;
+  const seen = new Set<string>();
+  for (const r of rows) {
+    max = Math.max(max, r.prowid);
+    let p: string | null = null;
+    let op: 'edit' | 'read' = 'read';
+    if (EDIT_TOOLS.has(r.tool ?? '')) { p = r.file_path ?? r.notebook_path; op = 'edit'; }
+    else if (typeof r.file_path === 'string') p = r.file_path;
+    else if (r.tool === 'mcp__codegraph__codegraph_node' && typeof r.file === 'string' && r.file.includes('/')) p = r.file;
+    if (!p) continue;
+    const key = `${op}\u0000${p}`;
+    if (seen.has(key)) continue; // 同一批里同一个文件只记最早那次
+    seen.add(key);
+    out.push({ path: p, op, seqNum: r.mseq ?? r.mrowid });
+  }
+  return max;
 }
 
 // ── 改动 3：compaction 检测 ──

@@ -36,7 +36,7 @@ export function resetScopeFile(root: string): void {
   try { fs.rmSync(scopeFilePath(root), { force: true }); } catch { /* 忽略 */ }
 }
 
-/** scope set：整体替换（--full = 逃生口，只解除 A/B/C 裁剪，ignore 永不受影响——方针 D5） */
+/** scope set：整体替换（--full = 逃生口，只解除 A/B 环境预设，调用参数与 ignore 都不受影响——方针 D5） */
 export function makeScopeFile(filters: ScopePredicate, opts?: { full?: boolean; by?: string }): ScopeFile {
   return {
     version: '1.0',

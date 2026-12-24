@@ -3,6 +3,39 @@
 所有显著变更将记录在此文件中。
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+- **进场记忆提示 `srelay hook-context`（design-recall §10）**：ZCode `UserPromptSubmit` / `SessionStart` hook。从用户消息里抽通用实体（任意域名 / 工单号 / 提交号 / 文件路径，无固定名单），本地查库后把记忆**指针**（标题 + 会话 id + 命中原因 + 行为引导，绝不含凭据本体）以 `additionalContext` 注入对话——AI 不用等人说"查查记忆"，丢个链接进来当年固化过的访问方法自动浮现；`--event session-start` 输出开场简报（最近在做 / 最近结论 / 未决数）。非接入项目或任何失败一律静默 exit 0。实测单次 108-143ms
+- **召回可信改造（[design-recall](docs/design-recall.md)，schema v5 → v6，只加不改）**：
+  - **谱系折并**：ZCode 的 fork / selection_side_chat 把父会话历史整份复制（实测一个项目 224 个会话里 200 个带 `parent_id`），此前被当成全新会话，同一句话在检索结果里出现 5-8 遍。现在读 `parent_id` + `task_type` 入 `sessions.parent_session_id` / `session_kind`，检索在截断前把同一谱系合成一条（其余挂 `alsoIn`，带类型与时间）；`suggest_related_sessions` 排除锚会话自家谱系；`list_sessions` 每行多 `kind` / `parentId`
+  - **结构化文件索引 `session_files`**：agent 工具实际读写过的文件（`Edit/Write` = 改过、`Read` 等 = 读过，独立游标 `toolRowid`）与正文提及分别入索引，带第一次动它的消息序号和"入索引时是否还在"。`get_file_history` / `srelay history` 重写：改过 > 读过 > 正文提到 > 仅全文匹配，按谱系折并，光文件名也能查，受 scope 约束
+  - **会话 ↔ git 桥**（`core/git/bridge.ts`，只存指针、查询时现问 git、不走 shell、超时 8s）：`get_session_detail(include_code:true)` 返回会话动过的文件 + 会话时间窗内的提交，三档可信度 `mentioned`（提交号在对话里出现过）> `files`（改了会话动过的文件）> `window`（只在时间窗内）；分叉会话只认分叉之后。`get_file_history` 顺带最近 10 次提交。新会话首次入库记当前分支（填上一直空着的 `git_branch`）。配置 `git.enabled`（缺省开，非 git 仓库自动失效）
+  - `srelay reextract [idPrefix]`：按当前提取规则批量重跑元数据提取（只跑还有正文的会话——归档会话与只带元数据的 imported 会话跑一遍会被清空）；`--vectors` 同时重算语义向量
+  - `get_session_detail` 新增 `include_injected`（默认跳过系统注入消息）、`include_code` / `code_limit`；`get_file_history` 新增 `limit`；`get_decisions` 新增 `since` / `limit`（默认最近 100 条，硬顶 500，输出 `total` / `truncated`）
+- `writeTx`：写事务撞车（守护周期 + 手动 `srelay sync`）时对 `SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT` 短退避重试
+- **记忆取代关系——记忆会过期，旧笔记让位**：实测 项目 B 的集成分支 12-09 已合并（PR #25），记忆库里 5 条笔记仍写着"未推送 / 未建 PR"，检索原样返回、没有任何过期标记。旧会话内容不可变（D21），所以不改写它，而是让新会话声明"我取代它"：
+  - `save_note` 新增 `supersedes`（被取代的旧笔记 ID，支持前缀，须是笔记）；`link_sessions` 的 `kind` 新增 `supersedes`（逐条校验，失败原因放进 `rejected`）。关系存在 `session_links`（kind='supersedes'，新 → 旧），不需要迁移 schema
+  - 被取代的会话默认不出现在 `search_sessions` / `list_sessions` / `get_decisions` / `get_unresolved` / `get_file_history` / `suggest_related_sessions` / 进场指针 / 开场简报 / `srelay search|list|history` / 交接包导出。`get_session_detail` 与 `srelay show` 仍可取，但带 `supersededBy` 和"已被取代、以新条为准"的提示；`search_sessions` / `list_sessions` 与 CLI 的 `--include-superseded` 可把它们带出来（每条带 `supersededBy`）
+  - 校验在写入之前（不合法时库里不多出半条笔记）：`save_note` 路径只能取代笔记、不能取代自己、一个会话只被取代一次（重复同一条幂等）、已被取代的会话不能再取代别人。撤销 = 删掉新会话（`srelay forget`），外键级联清掉关系，旧会话自动恢复可见
+  - 开场简报与进场指针**带日期**（`12-06(3天前)`，跨年带年份），"…"只在真被截断时出现；≥ 7 天的**状态类记录**（未合并 / 不建 PR / 待审核 / 进行中…）标 ⚠，并提示"以仓库与系统现状为准，确认已变的用 `save_note(supersedes=旧条 id)` 更新"。开场简报的未决数改为"近 14 天"
+
+### 修复
+- **`full` 模式丢掉调用参数**：`scope.json` 为 full 时本次调用的 `since/until/source/tag/file/topic` 被静默丢弃。现在 full 只解除环境预设（30 天窗、scope.json 谓词），调用参数始终生效（方针 §6.4 已澄清）
+- **系统注入混在"用户说的话"里**：ZCode 把 TodoWrite 提醒（12k 条）、工具入参回显（每条 ~8KB）、AGENTS.md 转储、git 状态快照、环境信息等十几种系统消息存成 user 角色。新增 `isInjectedMessage`（只认已知开头，24 种），提取、语义向量输入、`get_session_detail` 默认、git 桥统一跳过；存储与全文索引不动
+- **`files_mentioned` 靠猜且取前 20 个就停**：路径正则收紧为必须以已知扩展名结尾（`/Android`、`/fail` 这类斜杠碎片此前占一半），路径段放行中文，全收集后按出现次数排序、上限 60，过滤 node_modules / agent 工具自己的目录。实测碎片 2522 → 2
+- **语义融合位次**：此前语义命中一律排在字面命中之后，大库的字面命中总能填满 limit——换说法的查询里根因笔记（余弦 0.6+）一条都看不到。改为：兜底模式字面全命中 → 语义 → 弱字面；非兜底语义保底占一半名额。字面全命中永远最前不变
+- **语义模型在打包产物下报"不可用"**：transformers.js 的 CJS 入口只导出 `default`，`getPipeline` 现在两种入口都认；语义向量输入先跳过注入消息
+- **决策列表重复且无上限**：分叉副本里的同一条决策重复出现（1012 → 268）；`get_decisions` 默认最多 100 条
+- `srelay sync` 因 `SQLITE_BUSY_SNAPSHOT` 整个命令崩掉（见 `writeTx`）
+- **决策永远停在会话开头**：`extractDecisions` 凑满 10 条就停，留下的是**最早**的 10 条。实测 1661 条消息的会话，10 条决策全部来自前 20 条消息，后续推翻它们的结论一条没进库。改为全量去重后保留**最新**的 10 条；增量刷新（`refreshDecisionsIncremental`）与 confirm 的全量重算同一口径——此前增量追加的决策在 confirm 时被整个覆盖回最早的 10 条
+- **决策里混着"不是决策"的句子**：对真实库的全量候选归类抽样后定了守卫——问句（含没有问号的"…吗"）、待定事项（"决定是否…""决定要不要…""采用 A 还是 B"，恰恰是制造错误记忆的那类）、Markdown 标题中段冒出的动词、触发词歧义（决定性 / 选择器 / "查询、选择、打印" / "替换成"里的"换成" / "决定"="取决于"）、切分支切目录这类操作步骤、待办清单项、表格与 SQL 转储碎片。切句时把 Markdown 块级开头（标题 / 列表 / 表格 / 围栏）当边界，列表项不再粘进上一句后从句中截出半句。四个真实库对比：抽样目测精度约五成 → 八成以上；拿不准的形态一律放行。提取规则变了，存量会话要 `srelay reextract` 重跑才生效
+- **未决问题在 MCP 与 hook 里只增不减**：未决从不自动关闭（实测一个项目 618 条问题、158 条挂着未决），CLI 早就按 14 天淡出，`get_unresolved` 与开场简报没有同一口径。淡出口径收进 `listUnresolved`（默认 14 天；`get_unresolved` 新增 `max_age_days`，传 0 不限）；按提问时间倒序取最近 N 条——此前按会话创建时间排，长活会话里今天刚问的问题排在最后被截掉
+
+### 测试
+- 套件 260 → 315：新增 `scope/assemble`、`lineage`、`migration-v6`、`injected`、`session-files`、`git-bridge`（临时 git 仓库）、`writeTx`；契约测试补 full 模式筛选与注入跳过；语义测试补融合位次三条与缓存目录隔离（`SRELAY_SEMANTIC_CACHE_DIR`）
+- 记忆过期修复 +18（341 通过 / 4 跳过）：新增 `supersede`（取代关系全链路 + 决策列口径）、`extract` 守卫与最新 N 条、`confirm` 未决淡出、hook 简报与指针（集成 + 单元）；MCP 契约补 `supersedes` / `include_superseded` / `max_age_days`
+
 ## [0.6.0] - 2026-10-26
 
 ### 新增

@@ -9,7 +9,7 @@ export { dbFile } from '../shared/paths.js';
 
 export type DB = Database.Database;
 
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS sessions (
@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   content_hash      TEXT,
   source_file       TEXT,
   synced_at         TEXT,
-  meta_text         TEXT
+  meta_text         TEXT,
+  parent_session_id TEXT,          -- v6：谱系父会话（本库 id；fork/side chat/子代理/工作流子会话）
+  session_kind      TEXT           -- v6：源端类型 zcode task_type（interactive/fork/…）
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_sessions_src ON sessions(source, source_session_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions(project_id);
@@ -189,18 +191,35 @@ CREATE TABLE IF NOT EXISTS session_vectors (
   embedded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_vectors_model ON session_vectors(model);
+
+-- ═══════════ v6：结构化文件索引（design-recall §4）═════════
+-- kind：tool = agent 工具实际读写（高精度，来自 part(type='tool').state.input.file_path）；
+--       mention = 正文提及（正则 + 清洗）。path 为 posix 规范化（项目内相对路径，否则绝对路径），
+--       basename 单独一列：笔记常只写文件名，按文件名也能查到。
+-- op（仅 tool 行）：edit = Edit/Write 改过；read = 只读过。Read 调用远多于 Edit，不区分的话
+--       查一个常用文件时"改过它的会话"会被"只读过的会话"淹没。
+-- first_seq：第一次（改/读）它的消息序号——get_session_detail(start_msg=它) 可直接跳到现场。
+-- 只存路径不存内容（"为什么归会话，是什么归 git"）。file_exists = 入索引时文件是否还在（0/1），只标注不丢弃
+--（不能叫 exists——SQLite 保留字）。
+CREATE TABLE IF NOT EXISTS session_files (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  path       TEXT NOT NULL COLLATE NOCASE,
+  basename   TEXT NOT NULL,
+  kind       TEXT NOT NULL,
+  op         TEXT,
+  first_seq  INTEGER,
+  file_exists INTEGER,
+  PRIMARY KEY (session_id, path, kind)
+);
+CREATE INDEX IF NOT EXISTS idx_session_files_path ON session_files(path);
+CREATE INDEX IF NOT EXISTS idx_session_files_base ON session_files(basename);
 `;
 
-export function createDb(file: string = ':memory:'): DB {
-  const db = new Database(file);
-  if (file !== ':memory:') db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
-  const v = db.pragma('user_version', { simple: true }) as number;
-  if (v > SCHEMA_VERSION) {
-    db.close();
-    throw new Error(`数据库由更新版本的 srelay 创建（v${v} > 支持 v${SCHEMA_VERSION}），请升级 srelay（T30）`);
-  }
+/**
+ * 迁移（createDb 与 openExisting 共用）：两处各抄一份时很容易只改一边，这里收拢。
+ * 前置条件：v <= SCHEMA_VERSION 已由调用方校验。幂等：CREATE IF NOT EXISTS + ALTER 前查列。
+ */
+function migrate(db: DB, v: number): void {
   db.exec(DDL);
   // M2 迁移：给已有库加归档列（CREATE TABLE IF NOT EXISTS 不会加列）
   if (v < 2) {
@@ -217,7 +236,26 @@ export function createDb(file: string = ':memory:'): DB {
   if (v < 5) {
     db.prepare("DELETE FROM source_files WHERE source = 'zcode'").run();
   }
+  // v6 迁移（design-recall §3.2）：谱系两列。只加列不改数据；存量由下一次 sync 从源端回填。
+  if (v < 6) {
+    const cols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
+    if (!cols.some(c => c.name === 'parent_session_id')) db.exec('ALTER TABLE sessions ADD COLUMN parent_session_id TEXT');
+    if (!cols.some(c => c.name === 'session_kind')) db.exec('ALTER TABLE sessions ADD COLUMN session_kind TEXT');
+  }
   db.pragma(`user_version = ${SCHEMA_VERSION}`);
+}
+
+export function createDb(file: string = ':memory:'): DB {
+  const db = new Database(file);
+  if (file !== ':memory:') db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.pragma('busy_timeout = 5000');
+  const v = db.pragma('user_version', { simple: true }) as number;
+  if (v > SCHEMA_VERSION) {
+    db.close();
+    throw new Error(`数据库由更新版本的 srelay 创建（v${v} > 支持 v${SCHEMA_VERSION}），请升级 srelay（T30）`);
+  }
+  migrate(db, v);
   return db;
 }
 
@@ -232,20 +270,7 @@ export function openExisting(file: string): DB {
     throw new Error(`数据库由更新版本的 srelay 创建（v${v}），请升级 srelay（T30）`);
   }
   // 自动迁移：确保旧库升级到当前 schema
-  if (v < SCHEMA_VERSION) {
-    db.exec(DDL);
-    if (v < 2) {
-      const cols = db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name: string }>;
-      if (!cols.some(c => c.name === 'cleanup_at')) {
-        db.exec('ALTER TABLE sessions ADD COLUMN cleanup_at TEXT');
-        db.exec('ALTER TABLE sessions ADD COLUMN original_message_count INTEGER DEFAULT 0');
-      }
-    }
-    if (v < 5) {
-      db.prepare("DELETE FROM source_files WHERE source = 'zcode'").run();
-    }
-    db.pragma(`user_version = ${SCHEMA_VERSION}`);
-  }
+  if (v < SCHEMA_VERSION) migrate(db, v);
   return db;
 }
 
@@ -264,6 +289,12 @@ export interface UpsertCapture {
   lastEventAt: string;
   sourceFile: string;
   origin?: 'auto' | 'manual' | 'workflow';
+  /** [recall 1202] 谱系：父会话的本库 id（父会话尚未入库时也照写——折叠按 id 归组，不要求父行存在） */
+  parentSessionId?: string | null;
+  sessionKind?: string | null;
+  /** [recall 1202] 会话第一次入库时项目所在的分支（填上一直空着的 git_branch 列）。只在 INSERT 时写：
+   *  历史会话不猜（留空），长活会话后来切了分支也不改——"它是在哪条分支上开的头" */
+  gitBranch?: string | null;
 }
 
 export function upsertCapturedSession(
@@ -273,23 +304,26 @@ export function upsertCapturedSession(
   const existing = db
     .prepare('SELECT id, state, title FROM sessions WHERE source = ? AND source_session_id = ?')
     .get(s.source, s.sourceSessionId) as { id: string; state: string; title: string | null } | undefined;
+  const parent = s.parentSessionId ?? null;
+  const kind = s.sessionKind ?? null;
   if (!existing) {
     const id = require$sessionId(s.source, s.sourceSessionId);
     db.prepare(`
       INSERT INTO sessions (id, source, source_session_id, project_id, origin, state, title,
-                            created_at, last_event_at, source_file, meta_text, synced_at)
-      VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+                            created_at, last_event_at, source_file, meta_text, synced_at, parent_session_id, session_kind, git_branch)
+      VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(id, s.source, s.sourceSessionId, s.projectId, s.origin ?? 'auto', s.title ?? null, s.createdAt,
-      s.lastEventAt, s.sourceFile, metaTextOf(s.title ?? null), new Date().toISOString());
+      s.lastEventAt, s.sourceFile, metaTextOf(s.title ?? null), new Date().toISOString(), parent, kind, s.gitBranch ?? null);
     return { id, isNew: true, prevState: 'active', title: s.title ?? null };
   }
   // 标题为空时允许补填（首条用户消息晚到）；origin 显式传入时更新（手动 save 覆盖 auto）
+  // 谱系两列 COALESCE：源端这次没给（undefined）就保留旧值，不把已有谱系抹掉
   if (!existing.title && s.title) {
-    db.prepare('UPDATE sessions SET title = ?, meta_text = ?, last_event_at = ?, synced_at = ?, origin = COALESCE(?, origin) WHERE id = ?')
-      .run(s.title, metaTextOf(s.title), s.lastEventAt, new Date().toISOString(), s.origin ?? null, existing.id);
+    db.prepare('UPDATE sessions SET title = ?, meta_text = ?, last_event_at = ?, synced_at = ?, origin = COALESCE(?, origin), parent_session_id = COALESCE(?, parent_session_id), session_kind = COALESCE(?, session_kind) WHERE id = ?')
+      .run(s.title, metaTextOf(s.title), s.lastEventAt, new Date().toISOString(), s.origin ?? null, parent, kind, existing.id);
   } else {
-    db.prepare('UPDATE sessions SET last_event_at = ?, synced_at = ?, origin = COALESCE(?, origin) WHERE id = ?')
-      .run(s.lastEventAt, new Date().toISOString(), s.origin ?? null, existing.id);
+    db.prepare('UPDATE sessions SET last_event_at = ?, synced_at = ?, origin = COALESCE(?, origin), parent_session_id = COALESCE(?, parent_session_id), session_kind = COALESCE(?, session_kind) WHERE id = ?')
+      .run(s.lastEventAt, new Date().toISOString(), s.origin ?? null, parent, kind, existing.id);
   }
   return { id: existing.id, isNew: false, prevState: existing.state, title: existing.title ?? s.title ?? null };
 }
@@ -357,24 +391,33 @@ export interface SessionRow {
   id: string; source: string; source_session_id: string; state: string; origin: string;
   title: string | null; created_at: string; last_event_at: string | null;
   message_count: number; summary_rule: string | null;
+  /** v6 谱系两列（getSession/findSessionByPrefix/listSessions 必带；其它自写 SELECT 的调用方可选） */
+  parent_session_id?: string | null; session_kind?: string | null;
+  /** 会话第一次入库时项目所在的分支（历史会话为空） */
+  git_branch?: string | null;
 }
 
+const SESSION_COLS = 'id, source, source_session_id, state, origin, title, created_at, last_event_at, message_count, summary_rule, parent_session_id, session_kind, git_branch';
+
 export function getSession(db: DB, id: string): SessionRow | undefined {
-  return db.prepare('SELECT id, source, source_session_id, state, origin, title, created_at, last_event_at, message_count, summary_rule FROM sessions WHERE id = ?').get(id) as SessionRow | undefined;
+  return db.prepare(`SELECT ${SESSION_COLS} FROM sessions WHERE id = ?`).get(id) as SessionRow | undefined;
 }
 
 export function findSessionByPrefix(db: DB, prefix: string, projectId: string): SessionRow | undefined {
-  return db.prepare('SELECT id, source, source_session_id, state, origin, title, created_at, last_event_at, message_count, summary_rule FROM sessions WHERE project_id = ? AND id LIKE ? ORDER BY last_event_at DESC LIMIT 1').get(projectId, prefix + '%') as SessionRow | undefined;
+  return db.prepare(`SELECT ${SESSION_COLS} FROM sessions WHERE project_id = ? AND id LIKE ? ORDER BY last_event_at DESC LIMIT 1`).get(projectId, prefix + '%') as SessionRow | undefined;
 }
 
-export function listSessions(db: DB, opts: { projectId: string; source?: string; state?: string; limit?: number; offset?: number; where?: { sql: string; params: unknown[] } | null }): SessionRow[] {
+export function listSessions(db: DB, opts: { projectId: string; source?: string; state?: string; limit?: number; offset?: number; where?: { sql: string; params: unknown[] } | null; includeSuperseded?: boolean }): SessionRow[] {
   const conds = ['project_id = ?'];
   const params: unknown[] = [opts.projectId];
   if (opts.source) { conds.push('source = ?'); params.push(opts.source); }
   if (opts.state) { conds.push('state = ?'); params.push(opts.state); }
+  // [staleness 1209] 已被取代的会话默认不列（见 NOT_SUPERSEDED_WHERE）；交接包导出同走这里——
+  // 包里不带 session_links，带出去的旧笔记在对方库里会失去"已被取代"标记，反而成了现行结论
+  if (!opts.includeSuperseded) conds.push(NOT_SUPERSEDED_WHERE.sql);
   if (opts.where) { conds.push(opts.where.sql); params.push(...opts.where.params); }
   params.push(opts.limit ?? 20, opts.offset ?? 0);
-  return db.prepare(`SELECT id, source, source_session_id, state, origin, title, created_at, last_event_at, message_count, summary_rule FROM sessions s WHERE ${conds.join(' AND ')} ORDER BY COALESCE(s.last_event_at, s.created_at) DESC LIMIT ? OFFSET ?`).all(...params) as SessionRow[];
+  return db.prepare(`SELECT ${SESSION_COLS} FROM sessions s WHERE ${conds.join(' AND ')} ORDER BY COALESCE(s.last_event_at, s.created_at) DESC LIMIT ? OFFSET ?`).all(...params) as SessionRow[];
 }
 
 /** Scope 审计（方针 §7.2 scope_log；Team 版复用） */
@@ -467,13 +510,24 @@ export function dueConfirm(db: DB, projectId: string, cutoffIso: string): string
   return (db.prepare(`SELECT id FROM sessions WHERE project_id = ? AND state = 'pending_end' AND pending_at IS NOT NULL AND pending_at < ?`).all(projectId, cutoffIso) as Array<{ id: string }>).map(r => r.id);
 }
 
+export function messageBounds(db: DB, id: string): { first: number; last: number } {
+  return db.prepare(`SELECT COALESCE(MIN(seq_num),1) AS first, COALESCE(MAX(seq_num),1) AS last
+    FROM messages WHERE session_id=?`).get(id) as { first: number; last: number };
+}
+
 export function getMessageRange(db: DB, sessionId: string, fromSeq: number, toSeq: number): Array<{ role: string; content: string; seq_num: number; created_at: string | null }> {
   return db.prepare('SELECT role, content, seq_num, created_at FROM messages WHERE session_id = ? AND seq_num >= ? AND seq_num <= ? ORDER BY seq_num').all(sessionId, fromSeq, toSeq) as Array<{ role: string; content: string; seq_num: number; created_at: string | null }>;
 }
 
 // ───────────────────── Phase 2：confirmed 副作用与元数据查询 ─────────────────────
 
-import { extractMessages, extractDecisions, extractQuestions, summaryRule, type Msg, type ExtractedMeta } from '../core/extract/extract.js';
+import { extractMessages, extractDecisions, extractQuestions, summaryRule, isInjectedMessage, isNoiseFilePath, keepLatestDecisions, type Msg, type ExtractedMeta } from '../core/extract/extract.js';
+import { normalizeFilePath, fileBasename, fileExistsUnder } from '../core/extract/paths.js';
+
+/** 提取用的会话消息：跳过系统注入消息（见 isInjectedMessage）。保留原文。 */
+function extractable(msgs: Msg[]): Msg[] {
+  return msgs.filter((m) => !isInjectedMessage(m.content));
+}
 
 export function getSessionMessages(db: DB, sessionId: string): Msg[] {
   return (db.prepare('SELECT role, content, seq_num, created_at FROM messages WHERE session_id = ? ORDER BY seq_num')
@@ -484,10 +538,16 @@ export function getSessionMessages(db: DB, sessionId: string): Msg[] {
 /** confirmed 统一入口（judge 与 srelay confirm 共用）：提取元数据 + summary_rule + meta_text 重算 */
 /** [fork 0924] 提取刷新（不改变状态）：长活会话在 pending 转换时调用——
  *  决策/话题/问题随消息增量对齐，不再冻结到 6h 确认（mc整合包实测：活跃会话决策滞后 20+ 小时） */
-export function refreshExtraction(db: DB, id: string): boolean {
+export function refreshExtraction(db: DB, id: string, opts?: { root?: string; cleanIndex?: boolean }): boolean {
   const s = getSession(db, id);
   if (!s) return false;
-  const msgs = getSessionMessages(db, id); // meta 模式无正文 → 提取为空，摘要仅标题/计数
+  // meta 模式无正文 → 提取为空，摘要仅标题/计数；[recall 1202] 注入消息不参与提取（topics/files 不再被工具文档淹没）
+  const raw = getSessionMessages(db, id);
+  if (opts?.cleanIndex) {
+    const clear = db.prepare("UPDATE messages SET search_text='' WHERE session_id=? AND seq_num=? AND search_text<>''");
+    for (const m of raw) if (isInjectedMessage(m.content)) clear.run(id, m.seqNum);
+  }
+  const msgs = extractable(raw);
   const meta: ExtractedMeta = extractMessages(msgs);
   const summary = summaryRule(s.title, meta, {
     messageCount: s.message_count,
@@ -495,14 +555,15 @@ export function refreshExtraction(db: DB, id: string): boolean {
     firstAt: s.created_at,
     lastAt: s.last_event_at,
   });
-  applyExtraction(db, id, meta, summary);
+  applyExtraction(db, id, meta, summary, opts);
   return true;
 }
 
-export function confirmSession(db: DB, id: string, at: string): boolean {
+/** root（可选）：给了才能判断"文件此刻是否还在"，并把项目根下的绝对路径转成相对路径 */
+export function confirmSession(db: DB, id: string, at: string, opts?: { root?: string }): boolean {
   const s = getSession(db, id);
   if (!s) return false;
-  if (!refreshExtraction(db, id)) return false;
+  if (!refreshExtraction(db, id, opts)) return false;
   db.prepare(`UPDATE sessions SET state = 'confirmed', confirmed_at = ?, pending_at = NULL WHERE id = ?`).run(at, id);
   return true;
 }
@@ -517,12 +578,14 @@ export function refreshDecisionsIncremental(db: DB, id: string): boolean {
   let existing: Array<{ text: string; seq: number; at?: string }> = [];
   try { existing = JSON.parse((db.prepare('SELECT decisions FROM sessions WHERE id = ?').get(id) as { decisions?: string } | undefined)?.decisions ?? '[]'); } catch { existing = []; }
   const lastSeq = existing.reduce((m, d) => Math.max(m, d.seq ?? 0), 0);
-  const msgs = (db.prepare('SELECT role, content, seq_num AS seqNum, created_at AS createdAt FROM messages WHERE session_id = ? AND seq_num > ? ORDER BY seq_num')
-    .all(id, lastSeq) as Msg[]).map((m) => ({ ...m, role: m.role === 'user' ? 'user' as const : 'assistant' as const }));
-  const newDecs = extractDecisions(msgs).filter((d) => !existing.some((e) => e.text === d.text));
+  const msgs = extractable((db.prepare('SELECT role, content, seq_num AS seqNum, created_at AS createdAt FROM messages WHERE session_id = ? AND seq_num > ? ORDER BY seq_num')
+    .all(id, lastSeq) as Msg[]).map((m) => ({ ...m, role: m.role === 'user' ? 'user' as const : 'assistant' as const })));
+  const newDecs = extractDecisions(msgs);
   const newQs = extractQuestions(msgs);
   if (newDecs.length === 0 && newQs.length === 0) return true;
-  const mergedDecs = [...existing, ...newDecs];
+  // [staleness 1209] 与全量提取同一口径（keepLatestDecisions：前 20 字去重 + 只留最新 N 条）。
+  // 此前只做精确文本去重、不设上限，决策列随会话长度无限长；confirm 时又被全量结果整个覆盖
+  const mergedDecs = keepLatestDecisions([...existing, ...newDecs]);
   let questions: Array<{ q: string; seq: number; at?: string; unresolved: boolean }> = [];
   try { questions = JSON.parse((db.prepare('SELECT key_questions FROM sessions WHERE id = ?').get(id) as { key_questions?: string } | undefined)?.key_questions ?? '[]'); } catch { questions = []; }
   const qKeys = new Set(questions.map((q) => (q.q ?? '').slice(0, 40)));
@@ -539,7 +602,7 @@ export function refreshDecisionsIncremental(db: DB, id: string): boolean {
   return true;
 }
 
-export function applyExtraction(db: DB, id: string, meta: ExtractedMeta, summary: string): void {
+export function applyExtraction(db: DB, id: string, meta: ExtractedMeta, summary: string, opts?: { root?: string }): void {
   const s = getSession(db, id);
   // [fork 0924] meta_text 重写必须并回既有 user_tags（confirm/refresh 路径同 annotate/save——
   // 否则刷新一次，用户标签就从检索索引里静默消失）
@@ -563,6 +626,83 @@ export function applyExtraction(db: DB, id: string, meta: ExtractedMeta, summary
     metaTextOf(s?.title ?? null, topicsAndDecisions),
     id,
   );
+  // [recall 1202] 正文提及的文件同时进结构化索引（提取是全量幂等重算 → 整体替换）
+  replaceSessionMentionFiles(db, id, meta.files, opts?.root);
+}
+
+// ───────────────────────── v6：结构化文件索引 session_files（design-recall §4）─────────────────────────
+
+/**
+ * 正文提及的文件 → session_files(kind='mention')。只存路径不存内容。
+ * path 在项目根下的转相对路径（与 git 写法一致）；basename 单独一列——笔记常只写文件名。
+ */
+export function replaceSessionMentionFiles(db: DB, id: string, files: string[], root?: string): number {
+  // 删除+插入放一个事务：中途失败不会留下"旧索引已删、新索引没写全"的半截状态（外层已有事务时是保存点）
+  return db.transaction((): number => {
+    db.prepare("DELETE FROM session_files WHERE session_id = ? AND kind = 'mention'").run(id);
+    if (files.length === 0) return 0;
+    const ins = db.prepare("INSERT OR IGNORE INTO session_files (session_id, path, basename, kind, file_exists) VALUES (?, ?, ?, 'mention', ?)");
+    let n = 0;
+    for (const f of files) {
+      const p = normalizeFilePath(f, root);
+      if (!p) continue;
+      // path 列是 NOCASE，大小写不同的同一路径只留第一条
+      n += ins.run(id, p, fileBasename(p), fileExistsUnder(root, p)).changes;
+    }
+    return n;
+  })();
+}
+
+/**
+ * agent 工具实际读写过的文件（来自工具调用记录）→ session_files(kind='tool')。入库时增量写，幂等。
+ * 同一 (会话, 路径) 只留一行：改过优先于读过（op 升级为 edit，first_seq 改记第一次改它的位置）；
+ * 同为读过/同为改过时保留最早那次——"第一次动它是在哪"比"最后一次"更适合当跳转入口。
+ */
+export function upsertSessionToolFiles(db: DB, sessionId: string, files: Array<{ path: string; op: 'edit' | 'read'; seqNum?: number }>, root?: string): number {
+  if (files.length === 0) return 0;
+  const ins = db.prepare(`
+    INSERT INTO session_files (session_id, path, basename, kind, op, first_seq, file_exists) VALUES (?, ?, ?, 'tool', ?, ?, ?)
+    ON CONFLICT(session_id, path, kind) DO UPDATE SET
+      op = 'edit',
+      first_seq = COALESCE(excluded.first_seq, session_files.first_seq),
+      file_exists = COALESCE(excluded.file_exists, session_files.file_exists)
+    WHERE excluded.op = 'edit' AND session_files.op <> 'edit'
+  `);
+  let n = 0;
+  for (const f of files) {
+    const p = normalizeFilePath(f.path, root);
+    // agent 读自己的技能文件、插件缓存不算"碰过项目文件"
+    if (!p || isNoiseFilePath(p)) continue;
+    n += ins.run(sessionId, p, fileBasename(p), f.op, f.seqNum ?? null, fileExistsUnder(root, p, true)).changes;
+  }
+  return n;
+}
+
+export interface SessionFileRow { sessionId: string; kind: string; op: string | null; path: string; first_seq: number | null; file_exists: number | null; last_event_at: string | null }
+
+/**
+ * 查"哪些会话碰过这个文件"（design-recall §4）。match 两种口径：
+ *  - 带目录的路径：精确比 path 列（NOCASE）。不做"以它结尾"的模糊匹配——那会把别的仓库里
+ *    路径尾巴相同的文件也算进来（存成绝对路径的正是项目外的文件）；
+ *  - 光文件名：只比 basename 列（同名不同目录的都算，由调用方标 matchedPath）。
+ * 排序：改过 > 读过 > 正文提及，再按会话最近活跃倒序。调用方负责截断与谱系折叠。
+ */
+export function querySessionFiles(db: DB, opts: { projectId: string; match: { path: string; byBasename: boolean }; where?: { sql: string; params: unknown[] } | null; limit?: number }): SessionFileRow[] {
+  const conds = ['s.project_id = ?'];
+  const params: unknown[] = [opts.projectId];
+  if (opts.where) { conds.push(opts.where.sql); params.push(...opts.where.params); }
+  conds.push(opts.match.byBasename ? 'sf.basename = ?' : 'sf.path = ?');
+  params.push(opts.match.path);
+  params.push(opts.limit ?? 50);
+  return db.prepare(`
+    SELECT sf.session_id AS sessionId, sf.kind AS kind, sf.op AS op, sf.path AS path, sf.first_seq AS first_seq, sf.file_exists AS file_exists, s.last_event_at AS last_event_at
+    FROM session_files sf JOIN sessions s ON s.id = sf.session_id
+    WHERE ${conds.join(' AND ')}
+    ORDER BY CASE sf.kind WHEN 'tool' THEN 0 ELSE 1 END,
+             CASE sf.op WHEN 'edit' THEN 0 ELSE 1 END,
+             COALESCE(s.last_event_at, s.created_at) DESC
+    LIMIT ?
+  `).all(...params) as SessionFileRow[];
 }
 
 export interface DecisionRow {
@@ -570,14 +710,22 @@ export interface DecisionRow {
   text: string; seq: number; msgAt?: string;
 }
 
-export function listDecisions(db: DB, projectId: string, filter?: { topic?: string; source?: string }): DecisionRow[] {
+/** 未决问题的保质期（天）：老问题没被再问起就该淡出。CLI / MCP / hook / UI 共用同一口径 */
+export const UNRESOLVED_FADE_DAYS = 14;
+
+export const MAIN_SESSION_SQL = "COALESCE(s.session_kind,'') NOT IN ('subagent_child','workflow_child')";
+
+export function listDecisions(db: DB, projectId: string, filter?: { topic?: string; source?: string; since?: string; includeSuperseded?: boolean; mainOnly?: boolean }): DecisionRow[] {
   // [fork 0924b] 不再过滤 state='confirmed'——长活会话（一直 active）的决策也要可见，
   // 否则决策列再新鲜也进不了简报（mc整合包 0924 实测：791 条消息的活跃会话 9 条决策不可见）。
   // 未确认会话的"半成品"风险由抽取守卫+origin 排除+简报 48h 窗三层兜住。
-  const conds = ['project_id = ?', 'decisions IS NOT NULL', "(origin IS NULL OR origin != 'workflow')"];
+  const conds = ['s.project_id = ?', 's.decisions IS NOT NULL', "(s.origin IS NULL OR s.origin != 'workflow')"];
   const params: unknown[] = [projectId];
-  if (filter?.source) { conds.push('source = ?'); params.push(filter.source); }
-  const rows = db.prepare(`SELECT id, source, title, created_at, decisions, topics FROM sessions WHERE ${conds.join(' AND ')} ORDER BY created_at DESC`).all(...params) as Array<{
+  if (filter?.mainOnly) conds.push(MAIN_SESSION_SQL);
+  if (filter?.source) { conds.push('s.source = ?'); params.push(filter.source); }
+  // [staleness 1209] 已被取代的会话，它的决策不再出现（旧笔记里"分支未合并"之类的结论已作废）
+  if (!filter?.includeSuperseded) conds.push(NOT_SUPERSEDED_WHERE.sql);
+  const rows = db.prepare(`SELECT s.id, s.source, s.title, s.created_at, s.decisions, s.topics FROM sessions s WHERE ${conds.join(' AND ')} ORDER BY s.created_at DESC`).all(...params) as Array<{
     id: string; source: string; title: string | null; created_at: string; decisions: string; topics: string | null;
   }>;
   const out: DecisionRow[] = [];
@@ -590,14 +738,33 @@ export function listDecisions(db: DB, projectId: string, filter?: { topic?: stri
       out.push({ at: d.at ?? r.created_at, source: r.source, sessionId: r.id, title: r.title, text: d.text, seq: d.seq, msgAt: d.at });
     }
   }
-  return out.sort((a, b) => a.at.localeCompare(b.at));
+  out.sort((a, b) => a.at.localeCompare(b.at));
+  // [recall 1202] 同一决策文本只留最早一条：分叉副本把父会话历史整份复制，同一条决策会重复出现 5-8 遍
+  // （与 listUnresolved 同款做法）。按时间升序过滤，留下的自然是最早那次，出处指向原会话。
+  const seenText = new Set<string>();
+  const deduped = out.filter((d) => {
+    const key = (d.text ?? '').replace(/\s+/g, '').slice(0, 40);
+    if (!key || seenText.has(key)) return false;
+    seenText.add(key);
+    return true;
+  });
+  // since 放在去重之后：先筛后去重会让"窗口内最早的那份"顶替原会话，出处指到副本上
+  const since = filter?.since;
+  return since ? deduped.filter((d) => d.at >= since) : deduped;
 }
 
 export interface UnresolvedRow { q: string; at: string; source: string; sessionId: string; title: string | null }
 
-export function listUnresolved(db: DB, projectId: string, limit = 20): UnresolvedRow[] {
+/**
+ * 未决问题。按提问时间倒序取最近 limit 条；默认只留 UNRESOLVED_FADE_DAYS 天内的（maxAgeDays 传 0 = 不限）。
+ * [staleness 1209] 未决从不关闭——一个项目攒了 618 条、158 条挂着"未决"，开场简报里的"未决 N 条"只增不减。
+ * CLI 早就按 14 天淡出，MCP 与 hook 没有同一口径；现在收拢到这里。
+ */
+export function listUnresolved(db: DB, projectId: string, limit = 20, opts: { maxAgeDays?: number | null; mainOnly?: boolean } = {}): UnresolvedRow[] {
   // [fork 0924] 同步排除 workflow 施工会话（与 listDecisions 同规，问题 4 的垃圾同源）
-  const rows = db.prepare(`SELECT id, source, title, created_at, key_questions FROM sessions WHERE project_id = ? AND key_questions IS NOT NULL AND (origin IS NULL OR origin != 'workflow') ORDER BY created_at DESC`).all(projectId) as Array<{
+  const conds = ['s.project_id = ?', 's.key_questions IS NOT NULL', "(s.origin IS NULL OR s.origin != 'workflow')", NOT_SUPERSEDED_WHERE.sql];
+  if (opts.mainOnly) conds.push(MAIN_SESSION_SQL);
+  const rows = db.prepare(`SELECT s.id, s.source, s.title, s.created_at, s.key_questions FROM sessions s WHERE ${conds.join(' AND ')} ORDER BY s.created_at DESC`).all(projectId) as Array<{
     id: string; source: string; title: string | null; created_at: string; key_questions: string;
   }>;
   const out: UnresolvedRow[] = [];
@@ -613,6 +780,13 @@ export function listUnresolved(db: DB, projectId: string, limit = 20): Unresolve
       out.push({ q: q.q, at: q.at ?? r.created_at, source: r.source, sessionId: r.id, title: r.title });
     }
   }
+  // [staleness 1209] 先按提问时间倒序再截断：此前按"会话创建时间"排，长活会话里今天刚问的问题排在最后、被 limit 截掉
+  out.sort((a, b) => b.at.localeCompare(a.at));
+  const days = opts.maxAgeDays === undefined ? UNRESOLVED_FADE_DAYS : opts.maxAgeDays;
+  if (days && days > 0) {
+    const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
+    return out.filter((r) => r.at >= cutoff).slice(0, limit);
+  }
   return out.slice(0, limit);
 }
 
@@ -627,6 +801,7 @@ export interface SessionFull {
   summaryRule: string | null; userTags: string[]; author: string | null;
   importedFrom: string | null; originProject: string | null; contentHash: string | null;
   sourceFile: string | null;
+  parentSessionId: string | null; sessionKind: string | null;
 }
 
 export function getSessionFull(db: DB, id: string): SessionFull | undefined {
@@ -644,6 +819,7 @@ export function getSessionFull(db: DB, id: string): SessionFull | undefined {
     author: (r.author as string | null) ?? null, importedFrom: (r.imported_from as string | null) ?? null,
     originProject: (r.origin_project as string | null) ?? null,
     contentHash: (r.content_hash as string | null) ?? null, sourceFile: (r.source_file as string | null) ?? null,
+    parentSessionId: (r.parent_session_id as string | null) ?? null, sessionKind: (r.session_kind as string | null) ?? null,
   };
 }
 
@@ -789,10 +965,100 @@ export function countSemanticBacklog(db: DB, model: string): number {
 
 // ── 会话关联（P3-A 提前落地：link/get_linked 由 MCP 工具驱动） ──
 
-export function addSessionLink(db: DB, sessionId: string, linkedSessionId: string, kind: 'pinned' | 'continues' | 'related' = 'related'): number {
+export type LinkKind = 'pinned' | 'continues' | 'related' | 'supersedes';
+
+export function addSessionLink(db: DB, sessionId: string, linkedSessionId: string, kind: LinkKind = 'related'): number {
   if (sessionId === linkedSessionId) return 0;
+  // supersedes 带读侧后果（旧会话从各检索出口消失），必须过校验；要拿原因走 supersedeSession
+  if (kind === 'supersedes' && checkSupersede(db, linkedSessionId, sessionId)) return 0;
   return db.prepare('INSERT OR IGNORE INTO session_links (session_id, linked_session_id, kind, created_at) VALUES (?,?,?,?)')
     .run(sessionId, linkedSessionId, kind, new Date().toISOString()).changes;
+}
+
+// ── 取代关系（[staleness 1209]）──
+// 记忆会过期：笔记写着"分支未合并"，合并之后没人回去改，AI 检索到的仍是旧状态。
+// 旧会话内容不可变（D21），所以不是改写它，而是让新会话声明"我取代它"：
+// session_links 存一条 kind='supersedes'（session_id=新, linked_session_id=旧）——kind 是自由文本，不需要迁移 schema。
+// 读侧默认把"已被取代"的会话挡在检索出口之外；显式要看时给出"被谁取代"。
+// 撤销：删掉新会话（srelay forget），外键级联清掉这条关系，旧会话自动恢复可见。
+
+/** 各检索出口共用的"未被取代"过滤片段（引用 sessions 别名 s，与 ScopePredicate 编译出的片段同形） */
+export const NOT_SUPERSEDED_WHERE: { sql: string; params: unknown[] } = {
+  sql: "NOT EXISTS (SELECT 1 FROM session_links sl WHERE sl.kind = 'supersedes' AND sl.linked_session_id = s.id)",
+  params: [],
+};
+
+export interface Superseder {
+  sessionId: string;
+  title: string | null;
+  createdAt: string;
+  supersededAt: string; // 取代关系建立的时刻
+}
+
+/**
+ * 一批会话 → 取代它们的当前版本。沿链走到头（A←B←C 时 A 的当前版本是 C）；入参里没被取代的不出现在返回里。
+ */
+export function supersededByMap(db: DB, ids: string[]): Map<string, Superseder> {
+  const out = new Map<string, Superseder>();
+  const one = db.prepare(`
+    SELECT sl.session_id AS cur, sl.created_at AS at, s.title AS title, s.created_at AS ca
+    FROM session_links sl JOIN sessions s ON s.id = sl.session_id
+    WHERE sl.kind = 'supersedes' AND sl.linked_session_id = ?
+  `);
+  for (const id of [...new Set(ids)]) {
+    let cur = id;
+    let first: { at: string } | undefined;
+    let last: { cur: string; title: string | null; ca: string } | undefined;
+    const seen = new Set<string>([id]);
+    for (let depth = 0; depth < 16; depth++) {
+      const r = one.get(cur) as { cur: string; at: string; title: string | null; ca: string } | undefined;
+      if (!r || seen.has(r.cur)) break; // 环状脏数据不死循环
+      seen.add(r.cur);
+      first ??= r;
+      last = r;
+      cur = r.cur;
+    }
+    if (last && first) out.set(id, { sessionId: last.cur, title: last.title, createdAt: last.ca, supersededAt: first.at });
+  }
+  return out;
+}
+
+export class SupersedeError extends Error {
+  constructor(reason: string) { super(reason); this.name = 'SupersedeError'; }
+}
+
+/** 取代关系的前置校验：通过返回 null，否则返回给人看的原因。newId 允许还不存在（save_note 先校验再建笔记） */
+export function checkSupersede(db: DB, oldId: string, newId: string | null, opts?: { noteOnly?: boolean }): string | null {
+  const old = db.prepare('SELECT id, source, project_id FROM sessions WHERE id = ?').get(oldId) as
+    { id: string; source: string; project_id: string } | undefined;
+  if (!old) return '未找到要被取代的会话';
+  if (newId === oldId) return '会话不能取代自己';
+  if (opts?.noteOnly && old.source !== 'note') return '只能取代笔记（source=note）';
+  if (newId) {
+    const nu = db.prepare('SELECT project_id FROM sessions WHERE id = ?').get(newId) as { project_id: string } | undefined;
+    if (!nu) return '新会话不存在';
+    if (nu.project_id !== old.project_id) return '两个会话不在同一项目';
+    if (db.prepare("SELECT 1 FROM session_links WHERE kind = 'supersedes' AND linked_session_id = ?").get(newId)) {
+      return '新会话自身已被取代，不能再取代别的会话；请取代它的当前版本';
+    }
+  }
+  const prev = db.prepare(`
+    SELECT sl.session_id AS id, s.title AS title FROM session_links sl JOIN sessions s ON s.id = sl.session_id
+    WHERE sl.kind = 'supersedes' AND sl.linked_session_id = ?
+  `).get(oldId) as { id: string; title: string | null } | undefined;
+  // 一个会话只被取代一次：否则新旧两个版本都指向它，"当前版本"有歧义（重复调用同一条幂等）
+  if (prev && prev.id !== newId) return `目标已被「${prev.title ?? prev.id}」(${prev.id}) 取代；请改为取代当前版本，或去掉 supersedes`;
+  return null;
+}
+
+/** 建立"A 取代 B"。失败时 ok=false + reason，不写任何东西 */
+export function supersedeSession(db: DB, newId: string, oldId: string, opts?: { noteOnly?: boolean }): { ok: boolean; reason?: string; superseded?: Superseder } {
+  const reason = checkSupersede(db, oldId, newId, opts);
+  if (reason) return { ok: false, reason };
+  const now = new Date().toISOString();
+  db.prepare("INSERT OR IGNORE INTO session_links (session_id, linked_session_id, kind, created_at) VALUES (?,?,'supersedes',?)").run(newId, oldId, now);
+  const nu = db.prepare('SELECT title, created_at FROM sessions WHERE id = ?').get(newId) as { title: string | null; created_at: string };
+  return { ok: true, superseded: { sessionId: newId, title: nu.title, createdAt: nu.created_at, supersededAt: now } };
 }
 
 export interface LinkedSessionBrief {
@@ -819,7 +1085,12 @@ export function getLinkedSessions(db: DB, sessionId: string): LinkedSessionBrief
 
 // ── AI 笔记会话（MCP 写域：结论性记忆，source='note'，可溯源可检索） ──
 
-export function createNoteSession(db: DB, o: { projectId: string; title: string; content: string; tags?: string[] }): string {
+/** supersedes：本笔记取代的旧笔记 id。校验在写入之前——不合法时抛 SupersedeError，库里不多出半条笔记 */
+export function createNoteSession(db: DB, o: { projectId: string; title: string; content: string; tags?: string[]; root?: string; supersedes?: string }): string {
+  if (o.supersedes) {
+    const reason = checkSupersede(db, o.supersedes, null, { noteOnly: true });
+    if (reason) throw new SupersedeError(reason);
+  }
   const now = new Date();
   const nid = `note-${now.toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 6)}`;
   const id = require$sessionId('note', nid);
@@ -832,13 +1103,14 @@ export function createNoteSession(db: DB, o: { projectId: string; title: string;
     JSON.stringify(tags), metaTextOf(o.title, tags));
   insertMessage(db, { sessionId: id, role: 'user', content: o.content, seqNum: 1, createdAt: now.toISOString() });
   bumpMessageCount(db, id, 1);
-  confirmSession(db, id, now.toISOString()); // 立即提取（笔记中的决策句式直接进决策库）+ 摘要
+  confirmSession(db, id, now.toISOString(), { root: o.root }); // 立即提取（笔记中的决策句式直接进决策库）+ 摘要
   // confirm 会以提取结果重写 meta_text → 再并入标签，保证标签可搜
   const s = getSessionFull(db, id);
   if (s) {
     db.prepare('UPDATE sessions SET meta_text = ? WHERE id = ?')
       .run(metaTextOf(s.title, [...s.topics, ...tags]), id);
   }
+  if (o.supersedes) supersedeSession(db, id, o.supersedes, { noteOnly: true });
   return id;
 }
 
@@ -901,7 +1173,7 @@ export function insertMessage(
   const info = db.prepare(`
     INSERT OR IGNORE INTO messages (session_id, role, content, search_text, seq_num, created_at)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(m.sessionId, m.role, m.content, toSearchText(idxSource), m.seqNum, m.createdAt ?? null);
+  `).run(m.sessionId, m.role, m.content, isInjectedMessage(m.content) ? '' : toSearchText(idxSource), m.seqNum, m.createdAt ?? null);
   return info.changes;
 }
 

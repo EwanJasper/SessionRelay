@@ -28,7 +28,7 @@ export async function cmdConfirm(idPrefix: string): Promise<void> {
   try {
     const s = findSessionByPrefix(db, idPrefix, cfg.identity.project_id ?? root);
     if (!s) { console.log(pc.red('✗ 未找到会话：') + idPrefix); return; }
-    confirmSession(db, s.id, new Date().toISOString()); // 与 judge 同路：提取元数据 + summary_rule
+    confirmSession(db, s.id, new Date().toISOString(), { root }); // 与 judge 同路：提取元数据 + summary_rule
     const after = findSessionByPrefix(db, s.id, cfg.identity.project_id ?? root);
     console.log(pc.green('✓') + ` 已确认并提取：${s.id} 「${s.title ?? ''}」`);
     if (after?.summary_rule) console.log(pc.dim('  摘要：' + after.summary_rule.split('\n').slice(0, 3).join(' | ')));

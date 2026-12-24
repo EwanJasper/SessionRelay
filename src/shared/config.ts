@@ -25,6 +25,14 @@ export interface RelayConfig {
   identity: { project_id?: string; author?: string };
   /** 语义检索（可选增强，v4 设计：未启用=行为与纯 FTS 逐字节等价） */
   semantic?: { enabled?: boolean; model?: string; threshold?: number };
+  /** [recall 1202] 会话 ↔ git 桥（design-recall §5）：get_session_detail(include_code) / get_file_history 查询时现场问 git，
+   *  入库时记当前分支。默认开；项目不是 git 仓库时自动失效。设 { enabled: false } 关闭 */
+  git?: { enabled?: boolean };
+}
+
+/** git 桥是否启用（缺省 = 启用） */
+export function gitEnabled(cfg: RelayConfig): boolean {
+  return cfg.git?.enabled !== false;
 }
 
 export function defaultConfig(): RelayConfig {

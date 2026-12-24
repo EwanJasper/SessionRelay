@@ -1,10 +1,11 @@
 // 相关会话推荐（design-related）：搜索是你带着词去找，推荐是库主动告诉你"这几个是一伙的"。
 // 双轨：向量轨（semantic 已启用）+ 重叠轨（纯元数据降级）；融合 = 向量优先、重叠补足。
 // 完全无状态：无新表、无 schema 变更、不写 session_links（推荐不产生持久关系，防回音室固化）。
-import type { DB } from '../store/db.js';
+import { NOT_SUPERSEDED_WHERE, type DB } from '../store/db.js';
 import type { RelayConfig } from '../shared/config.js';
 import { cachedSessionVectors, getEmbedder, semanticInputOf, DEFAULT_THRESHOLD } from './semantic.js';
 import { segment } from '../core/tokenize/tokenizer.js';
+import { projectLineageRoots } from './lineage.js';
 
 export interface RelatedItem {
   sessionId: string;
@@ -68,10 +69,12 @@ interface CandidateRow {
 }
 
 function loadCandidates(db: DB, projectId: string, excludeId: string, confirmedOnly: boolean): CandidateRow[] {
+  // [staleness 1209] 已被取代的会话不做推荐候选：把一条过时的笔记推成"相关"，读到的就是旧结论
   return db.prepare(`
     SELECT s.id, s.title, s.source, s.created_at, s.state, s.topics, s.files_mentioned, s.user_tags,
       (SELECT content FROM messages m WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.seq_num LIMIT 1) AS first_user
     FROM sessions s WHERE s.project_id = ? AND s.id != ?${confirmedOnly ? " AND s.state = 'confirmed'" : ''}
+      AND ${NOT_SUPERSEDED_WHERE.sql}
   `).all(projectId, excludeId) as CandidateRow[];
 }
 
@@ -91,6 +94,13 @@ export async function suggestRelated(db: DB, cfg: RelayConfig, opts: RelatedOpti
   const out: RelatedItem[] = [];
   let viaVectorAny = false;
 
+  // [recall 1202] 自家谱系不算"相关"：分叉副本和父对话派出的子会话与本会话同源，
+  // 推荐它们等于推荐自己的复制品（design-related §8 R4 登记的副本噪音，这里根治）
+  const roots = projectLineageRoots(db, opts.projectId);
+  const anchorRoot = roots.get(opts.anchorId);
+  const sameFamily = new Set(anchorRoot === undefined ? [] : [...roots].filter(([, r]) => r === anchorRoot).map(([id]) => id));
+  sameFamily.delete(opts.anchorId);
+
   // ── 向量轨 ──
   const embedder = await getEmbedder(cfg);
   if (embedder) {
@@ -103,6 +113,7 @@ export async function suggestRelated(db: DB, cfg: RelayConfig, opts: RelatedOpti
         ));
       const scored: Array<{ id: string; score: number }> = [];
       for (const c of loadCandidates(db, opts.projectId, opts.anchorId, true)) {
+        if (sameFamily.has(c.id)) continue;
         const v = vectors.get(c.id);
         if (!v) continue;
         const d = cos(anchorVec, v);
@@ -126,6 +137,7 @@ export async function suggestRelated(db: DB, cfg: RelayConfig, opts: RelatedOpti
     if (anchorRow) {
       const a = { topics: jarr(anchorRow.topics), tags: jarr(anchorRow.user_tags), files: jarr(anchorRow.files_mentioned), tokens: titleTokens(anchorRow.title) };
       const rest = loadCandidates(db, opts.projectId, opts.anchorId, false)
+        .filter((c) => !sameFamily.has(c.id))
         .map((c) => ({ row: c, hit: overlapScore(a, metaOf(c)) }))
         .filter((x) => x.hit.score > 0)
         .sort((x, y) => y.hit.score - x.hit.score);

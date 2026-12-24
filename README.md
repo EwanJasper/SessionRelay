@@ -133,6 +133,7 @@ stateDiagram-v2
 - Session-level AND coverage with OR fallback: compound words split ("认证方案" → 认证 + 方案), quoted phrases match exactly (`"按月分区"`)
 - Every result **carries a mandatory provenance block** (session ID / source tool / date / message numbers / snippet)
 - **Semantic search (optional)**: `srelay semantic enable` — paraphrased queries now hit ("登录" ↔ "authentication", "很卡" ↔ "performance"). Local CPU inference (bge-small-zh), zero cloud; literal hits always rank first and are never replaced — semantic only appends, flagged `viaSemantic`, capped at top-5. Not enabled = byte-identical behavior to pure literal search. Measured: synonym-query miss rate 33% → **0%**
+- **Recall you can trust** ([design-recall](docs/design-recall.md)): forked copies of a conversation are folded into one hit (the rest under `alsoIn`); system-injected messages (TodoWrite reminders, tool-call echoes, git snapshots) are skipped when extracting metadata, embedding, and when you ask for `role:"user"`; `get_file_history` answers "who edited / read / mentioned this file" from the agent's **actual tool calls** (edit > read > mention, with the message number to jump to); `get_session_detail(include_code:true)` adds the files a session touched and the commits inside its time window, confidence-tagged (`mentioned` > `files` > `window`) by asking git at query time (no shell, 8s timeout, `git.enabled` to turn off). After upgrading: `srelay sync && srelay reextract --vectors`
 
 ### 🧹 Right to be forgotten (`srelay forget`)
 Deletion belongs to humans — **AI / MCP tools have zero delete power** (tool list stays at 15, forever):
@@ -156,12 +157,12 @@ Once your AI agent connects via MCP, it stops being amnesiac in this project:
 | Tool | Question it answers |
 | ---- | ------------------- |
 | `search_sessions` | "Did we ever discuss X?" (Chinese/English full-text + metadata filters) |
-| `get_session_detail` | "What exactly did we say?" (full messages, ranged, role-filtered) |
+| `get_session_detail` | "What exactly did we say?" (full messages, ranged, role-filtered; `include_code` adds touched files + commits) |
 | `list_sessions` | "What topics has this project covered?" |
-| `get_decisions` | "Why X instead of Y?" (all confirmed decisions, with provenance) |
-| `get_file_history` | "Why is this file written this way?" (cross-session file discussion history) |
+| `get_decisions` | "Why X instead of Y?" (confirmed decisions, deduplicated, with provenance) |
+| `get_file_history` | "Who edited / read / mentioned this file, and when?" (tool-call index + text, folded by lineage, with recent commits) |
 | `suggest_related_sessions` | "What else relates to this discussion?" (algorithmically discovered, explainable reasons) |
-| `get_unresolved` | "What's still undecided?" (open questions) |
+| `get_unresolved` | "What's still undecided?" (open questions from the last 14 days; `max_age_days: 0` for all) |
 | `get_stats` | "How big is the memory?" (sessions/sources/size) |
 | `set_scope` | Retrieval-boundary escape hatch |
 
@@ -173,11 +174,11 @@ Once your AI agent connects via MCP, it stops being amnesiac in this project:
 | Tool | Capability | Safety boundary |
 | ---- | ---------- | --------------- |
 | `annotate_session` | tag sessions / write human summaries | metadata only, never rewrites conversations |
-| `save_note` | AI records conclusions as notes (decision phrasing enters the decision library) | `source=note`, identifiable and auditable |
+| `save_note` | AI records conclusions as notes (decision phrasing enters the decision library); `supersedes` retires an outdated note | `source=note`, identifiable and auditable; superseding is reversible (delete the new note) |
 | `export_handoff` | produce a .hop handoff package | read-only export |
 | `import_handoff` | import a package (sha256 verified + normalized) | **quarantine by default** (bodies pending release) |
 | `release_quarantine` | release quarantined message bodies | explicit call required |
-| `link_sessions` | relate sessions (continues/related/pinned) | links are queryable and revocable |
+| `link_sessions` | relate sessions (continues/related/pinned/supersedes) | links are queryable and revocable |
 | `get_linked_sessions` | bidirectional link queries | read-only |
 
 </details>
@@ -326,7 +327,8 @@ Correct behavior: the AI calls `get_decisions` or `search_sessions` and answers 
 
 ### Context safety (the AI never "eats too much")
 
-- `get_session_detail` defaults to 20 messages × 1,000 chars ≈ 20KB, hard-capped at 50KB
+- `get_session_detail` defaults to 20 messages × 1,000 chars ≈ 20KB, hard-capped at 50KB; injected system messages don't count against the 20
+- `include_code` returns at most 40 files + 10 commits (`code_limit` up to 100); when commits are truncated the hint says how many of each confidence were cut
 - When truncated, responses carry `truncated: true` plus actionable hints (`role="user"` to see only your prompts / `get_decisions()` for conclusions / paginate)
 - More requires explicit parameters — safe by default, no trust in model restraint
 

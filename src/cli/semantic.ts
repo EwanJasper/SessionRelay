@@ -48,7 +48,7 @@ export async function cmdSemantic(f: SemanticFlags): Promise<void> {
       if (!ok) {
         die(
           'transformers.js 安装失败（网络或权限）',
-          `手动安装：npm i --prefix ~/.sessionrelay/semantic @huggingface/transformers@3 后重试；国内模型下载可设 HF_ENDPOINT=https://hf-mirror.com`,
+          `手动安装：npm i --prefix ~/.sessionrelay-semantic @huggingface/transformers@3 后重试；国内模型下载可设 HF_ENDPOINT=https://hf-mirror.com`,
         );
       }
     } else {

@@ -106,6 +106,8 @@ srelay related <id|前缀>          # 人用：表格输出（分数/理由/标�
 | 5 | 推荐若写入 session_links 会形成 A→B→A 持久循环固化（回音室） | §7 原本就裁决不写 links | 补记裁决理由：无状态是防回音室的结构性保证，不只是省事 |
 | 6 | AI 把 suggestions 当检索结果直接引用的风险 | 输出形态评审 | §5：hint 明示"导航线索，内容以 get_session_detail 为准"，每条带 provenance |
 
+> **R4 修订（2026-12-02，[design-recall](design-recall.md) §3.2）**：ZCode 的 fork / selection_side_chat 副本现在按谱系（`session.parent_id` + `task_type`）在检索里折并为一条（其余成员挂 `alsoIn`），`suggest_related_sessions` 也排除锚会话自家谱系。"副本不做归组"对导入副本（#imp 后缀）仍成立。
+
 ### 第三轮（收尾扫描）——3 项修订
 | # | v1 缺陷 | 证据 | 修订 |
 |---|---|---|---|

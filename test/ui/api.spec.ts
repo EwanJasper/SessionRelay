@@ -212,3 +212,20 @@ describe('ui · 会话遗忘（v1.4 · U14：与 CLI forget 同核心）', () =>
     expect(() => uiForgetSession(PROJ_D, 'fd-1')).toThrow(SessionNotFound);
   });
 });
+
+it('按真实消息分页，序号 0 和跳号均可定位', () => {
+  const db = openExisting(dbFile(PROJ_A));
+  const id = 'sparse-ui';
+  try {
+    insertSession(db, { id, source: 'zcode', sourceSessionId: id, projectId: projectIdOf(PROJ_A), createdAt: new Date().toISOString() });
+    for (let i = 0; i < 51; i++) insertMessage(db, { sessionId: id, role: 'user', content: '正文', seqNum: i * 100 });
+    const first = uiSessionMessages(PROJ_A, id, 0);
+    expect(first).toMatchObject({ from: 0, to: 4900, page: 1, pages: 2, total: 51 });
+    const last = uiSessionMessages(PROJ_A, id, first.to + 1);
+    expect(last).toMatchObject({ from: 5000, previous: 4900, page: 2, pages: 2 });
+    expect(uiSessionMessages(PROJ_A, id, last.previous).from).toBe(0);
+  } finally {
+    db.prepare('DELETE FROM sessions WHERE id=?').run(id);
+    db.close();
+  }
+});

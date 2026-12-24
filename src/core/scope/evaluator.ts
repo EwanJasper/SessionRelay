@@ -1,6 +1,7 @@
 // Scope 谓词与求值器（方针 §6.4 / 技术方案 §3.4，规格模式）：
 // 交集语义（方针 D5）：scope.json(B) ∩ 调用参数 ∩ auto-scope(A)，只能互相收窄；
-// 唯一放行通道 mode:'full'（set_scope 逃生口）——丢弃 A/B/C 裁剪，但 ignore 永在。
+// 逃生口 mode:'full'：scope.json 的 full 只解除 A/B 环境预设（见 assemble.ts）；
+// 调用谓词自己声明 full 才整体放行。ignore 永在。
 export interface ScopePredicate {
   topics?: string[];
   tags?: string[];
@@ -96,7 +97,8 @@ export interface ScopeAssemblyInput {
 
 /**
  * `_scoped_where()`（方针 Phase 0 S4 出口标准）：
- * 生效范围 = ignore ∩ (escape ? 空 : B ∩ call ∩ A)；escape = 任一档声明 mode:'full'。
+ * 生效范围 = ignore ∩ (escape ? 空 : B ∩ call ∩ A)；escape = call 声明 mode:'full'
+ * （或直接传入 full 的 B 档——assemble 已在上游解除 A/B，正常不会传 full 的 B 进来）。
  */
 export function buildScopeFilter(input: ScopeAssemblyInput): ScopedWhere | null {
   const ignoreFrag = compilePredicate(input.ignore ?? null, { negate: true });

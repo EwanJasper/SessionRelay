@@ -73,7 +73,7 @@ export async function cmdSave(f: SaveFlags): Promise<void> {
     for (const d of picked) {
       const row = db.prepare('SELECT id FROM sessions WHERE source = ? AND source_session_id = ?').get(d.source, d.sourceSessionId) as { id: string } | undefined;
       if (!row) continue;
-      confirmSession(db, row.id, new Date().toISOString());
+      confirmSession(db, row.id, new Date().toISOString(), { root });
       savedIds.push(row.id);
     }
 

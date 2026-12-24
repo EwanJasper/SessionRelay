@@ -93,7 +93,7 @@ function handle(req: http.IncomingMessage, res: http.ServerResponse, token: stri
       const f = Number(u.searchParams.get('from') ?? '1');
       return json(res, 200, {
         ok: true,
-        data: uiSessionMessages(u.searchParams.get('root') ?? '', u.searchParams.get('id') ?? '', Number.isFinite(f) && f > 0 ? Math.floor(f) : 1),
+        data: uiSessionMessages(u.searchParams.get('root') ?? '', u.searchParams.get('id') ?? '', Number.isFinite(f) && f >= 0 ? Math.floor(f) : 0),
       });
     }
     if (u.pathname === '/api/session/search') {

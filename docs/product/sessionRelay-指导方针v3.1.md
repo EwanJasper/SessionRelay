@@ -272,6 +272,8 @@ FTS5 默认 unicode61 分词器不切中文（整句一个 token，搜"数据库
 
 即：调用时参数与 scope.json 只能互相**收窄**，不能互相放宽。这消除了 v2.1 平铺优先级链里"agent 用参数绕开项目契约"的歧义。
 
+> **full 的口径（2026-12-02 澄清，design-recall §3.1）**：`full` 解除的是**环境预设**（A 的 30 天窗、scope.json 的谓词）；**本次调用自带的筛选参数始终生效**（`since/until/source/tag/file/topic`），除非调用自己声明 `mode:'full'`。此前 full 一开，调用参数被静默丢掉且无提示。
+
 **命中不足提示**：FTS5 命中数 < 阈值（默认 3）时返回 hint：`"当前 scope 命中 N 条，全库另有 M 条可用，可 set_scope({mode:'full'}) 放宽"`。
 
 **已知坑与对策**：scope 收太紧 → hint + 逃生口；国产 agent 无 cwd/git → Adapter 声明各自最强身份信号，拿不到 fallthrough；同窗口多 agent 并发 → MVP 按 project+cwd 归属（已知会串台，接受），Phase 4 引入 branch/PID 归属。

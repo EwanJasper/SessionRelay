@@ -78,6 +78,8 @@
 
 **融合原则：字面命中永远优先，语义只做补充发现**——阈值内才出现、排序在 FTS 之后、绝不替换或抑制 FTS 结果。这保证"对照组不劣化"在构造上成立。
 
+> **融合位次修订（2026-12-02，[design-recall](design-recall.md) §3.4）**：上面的图是 v1 原样。"A 在前 + B−A 追加"在真实大库上等于语义失效——巨型会话靠跨消息凑齐常用词也能"字面全命中"把 limit 占满。现行规则两条：① 兜底模式（没有会话覆盖全部关键词）：字面全命中 → 语义 → 只沾到部分词的弱字面命中；② 非兜底：字面命中之间相对顺序不变，但语义保底占一半名额（`floor(limit/2)`），插在前一半字面命中之后。语义 top-K 在谱系折叠之后取；向量输入先跳过系统注入消息（design-recall §3.3）。"字面全命中永远最前"不变。
+
 **生命周期语义（R9）**：嵌入只发生在 confirmed 之后——**记忆层服务的是"过去的会话"**；active 会话的正文还在增长（嵌了就过期），且当下会话本就在上下文里，不是记忆层场景。digest 候选 = `state='confirmed' AND (无向量行 OR model 不匹配)`——imported 会话（直插 confirmed）天然覆盖。
 
 **多进程缓存一致性（R1，一轮评审）**：向量集合在进程内 `Map<sessionId, Float32Array>` 缓存，但嵌入发生在守护进程、检索发生在 MCP serve 进程——缓存必须失效检测：每次查询前比对库签名 `SELECT COUNT(*), MAX(embedded_at) FROM session_vectors WHERE model=?`，签名变化才重载（签名查询 <1ms，重载仅在有新向量时）。
@@ -202,5 +204,5 @@ srelay semantic test "查询词"  # 对比模式：FTS 命中 vs 语义命中 vs
 2. **§3.1 缓存目录名修正（实现期抓到的真 bug）**：`~/.sessionrelay/semantic` 会在用户家目录创建 `.sessionrelay` 目录——findRelayRoot 向上探测同名即把**用户主目录误判为已初始化项目**，污染所有子目录 init。已改为 `~/.sessionrelay-semantic`（绝不与项目标记目录重名，代码注释钉死此教训）。
 3. **transformers.js v3 两处实测行为**：pipeline 返回 Tensor（`.data` 取扁平向量，非嵌套数组）；`normalized:true` 选项未生效（分数呈点积量级）→ 按 R2 在 embed() 内强制 L2 归一化。bge-small-zh 维度 512（384 是英文版）。
 4. **依赖安装实测**：`npm i --prefix ~/.sessionrelay-semantic @huggingface/transformers@3` 走 npmmirror 14s 装完（含 onnxruntime-node 二进制）；模型经 `HF_ENDPOINT=https://hf-mirror.com` 首次下载约 5s、后续缓存命中 0.3s 加载；嵌入均速 ~20ms/条（CPU）。
-5. **top-K 与 limit 的关系**：语义 top-5 在 engine 内追加于 FTS 命中之后，最终统一 `slice(limit)`——FTS 满额时语义被截属预期（语义价值在 FTS 稀结果场景）。
+5. **top-K 与 limit 的关系**：语义 top-5 在 engine 内追加于 FTS 命中之后，最终统一 `slice(limit)`——FTS 满额时语义被截属预期（语义价值在 FTS 稀结果场景）。**（2026-12-02 已由 design-recall §3.4 修订：FTS 满额时语义不再被截——兜底模式语义排在弱字面命中之前，非兜底语义保底占一半名额；见 §3.2 的修订注。）**
 6. **归档会话的 digest 语义**：软归档删向量后，会话仍为 confirmed 且无向量 → digest 会以纯标题重嵌（标题向量，无害且与 FTS meta 路一致）。

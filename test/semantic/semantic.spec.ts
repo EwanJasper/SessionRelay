@@ -76,7 +76,7 @@ describe('semantic · 融合逻辑（手工向量注入）', () => {
     const b = hits2.find((h) => h.sessionId === 'bbbb000000000001');
     expect(b).toBeDefined();
     expect(b!.viaSemantic).toBe(true);
-    expect(b!.snippet).toContain('缓存'); // 语义命中回填标题做 snippet
+    expect(b!.snippet).toContain('Redis'); // [recall 1202] 语义命中用首条真实消息做 snippet（此前只回填标题）
     // FTS 结果仍在且在前
     expect(hits2[0].sessionId).toBe('aaaa000000000001');
     expect(hits2[0].viaSemantic).not.toBe(true);
@@ -189,7 +189,7 @@ describe('semantic · 兼容与降级', () => {
     db.exec('DROP TABLE session_vectors');
     db.close();
     const db2 = createDb(':memory:'); // openExisting 同源迁移逻辑
-    expect(db2.pragma('user_version', { simple: true })).toBe(5);
+    expect(db2.pragma('user_version', { simple: true })).toBe(6);
     expect((db2.prepare('SELECT COUNT(*) n FROM session_vectors').get() as { n: number }).n).toBe(0);
     db2.close();
     void db;
@@ -199,11 +199,20 @@ describe('semantic · 兼容与降级', () => {
     const db = seedAB();
     // 用不存在的模型名触发加载失败——无论本机是否装有 transformers 依赖，降级路径都成立
     delete process.env.SRELAY_SEMANTIC_FAKE;
+    // [recall 1202] 缓存目录重定向到临时目录：不再解析真实 ~/.sessionrelay-semantic（本机装了真依赖时，
+    // 旧写法会真的去加载模型）；"依赖不存在"与"模型加载失败"走同一条降级路径
+    const prevCache = process.env.SRELAY_SEMANTIC_CACHE_DIR;
+    process.env.SRELAY_SEMANTIC_CACHE_DIR = path.join(TMP, 'no-such-cache');
     const cfg = cfgWith({ enabled: true, model: 'nonexistent/model-xxx' });
     resetSemanticCaches();
-    const r = await semanticSearch(db, cfg, '登录', { project: PID });
-    expect(r).toBeNull(); // 降级而非崩溃
-    resetSemanticCaches();
+    try {
+      const r = await semanticSearch(db, cfg, '登录', { project: PID });
+      expect(r).toBeNull(); // 降级而非崩溃
+      expect(fs.existsSync(process.env.SRELAY_SEMANTIC_CACHE_DIR)).toBe(false); // 降级路径不落任何文件
+    } finally {
+      if (prevCache === undefined) delete process.env.SRELAY_SEMANTIC_CACHE_DIR; else process.env.SRELAY_SEMANTIC_CACHE_DIR = prevCache;
+      resetSemanticCaches();
+    }
     db.close();
   });
 
@@ -256,6 +265,75 @@ describe('semantic · 兼容与降级', () => {
     const readme = fs.readFileSync(path.resolve('README.md'), 'utf8');
     expect(readme).toContain('Semantic search (optional)');
     expect(readme).toContain('srelay semantic enable');
+  });
+});
+
+describe('[recall 1202] 融合位次 · 兜底模式下语义命中排在"只沾到部分关键词"的字面结果之前', () => {
+  function seedPartial() {
+    const db = createDb();
+    // A：字面只沾到"邮件"；B：与查询字面无关，只能靠语义找回
+    insertSession(db, { id: 'part0000000000001', source: 'zcode', sourceSessionId: 'pa', projectId: PID, createdAt: '2026-08-20T08:00:00Z', title: '邮件配置', state: 'confirmed' });
+    insertMessage(db, { sessionId: 'part0000000000001', role: 'user', content: '邮件 SMTP 配置', seqNum: 1 });
+    insertSession(db, { id: 'sem00000000000001', source: 'note', sourceSessionId: 'nb', projectId: PID, createdAt: '2026-08-21T08:00:00Z', title: '队列滞留诊断', state: 'confirmed' });
+    insertMessage(db, { sessionId: 'sem00000000000001', role: 'user', content: '队列滞留不结算的根因', seqNum: 1 });
+    return db;
+  }
+
+  it('兜底（没有会话覆盖全部关键词）：语义命中在前，部分命中的字面结果在后', () => {
+    const db = seedPartial();
+    const hits = searchSessions(db, { project: PID, query: '邮件 排队', limit: 10, semanticHits: [{ sessionId: 'sem00000000000001', score: 0.6 }] });
+    expect(hits.map((h) => h.sessionId)).toEqual(['sem00000000000001', 'part0000000000001']);
+    expect(hits[0].viaSemantic).toBe(true);
+    db.close();
+  });
+
+  it('非兜底（有字面全命中）：字面全命中仍在语义之前——原有规则不变', () => {
+    const db = seedPartial();
+    const hits = searchSessions(db, { project: PID, query: '邮件 SMTP', limit: 10, semanticHits: [{ sessionId: 'sem00000000000001', score: 0.6 }] });
+    expect(hits.map((h) => h.sessionId)).toEqual(['part0000000000001', 'sem00000000000001']);
+    db.close();
+  });
+
+  it('兜底 + limit：语义命中不再被大量部分命中的字面结果挤出结果', () => {
+    const db = seedPartial();
+    for (let i = 0; i < 30; i++) {
+      const id = `nois${String(i).padStart(11, '0')}`;
+      insertSession(db, { id, source: 'zcode', sourceSessionId: `n${i}`, projectId: PID, createdAt: '2026-08-22T08:00:00Z', title: `邮件噪音 ${i}`, state: 'confirmed' });
+      insertMessage(db, { sessionId: id, role: 'user', content: `邮件相关的另一段文字 ${i}`, seqNum: 1 });
+    }
+    const hits = searchSessions(db, { project: PID, query: '邮件 排队', limit: 5, semanticHits: [{ sessionId: 'sem00000000000001', score: 0.6 }] });
+    expect(hits[0].sessionId).toBe('sem00000000000001'); // 修复前：31 条"邮件"兜底命中把它挤到第 32 位
+    db.close();
+  });
+
+  it('非兜底（巨型会话靠跨消息凑齐全关键词）：语义保底占一半名额，插在前一半字面命中之后；字面之间顺序不变', () => {
+    const db = seedPartial();
+    for (let i = 0; i < 30; i++) {
+      const id = `full${String(i).padStart(12, '0')}`;
+      insertSession(db, { id, source: 'zcode', sourceSessionId: `f${i}`, projectId: PID, createdAt: '2026-08-22T08:00:00Z', title: `邮件配置 ${i}`, state: 'confirmed' });
+      insertMessage(db, { sessionId: id, role: 'user', content: `邮件 SMTP 配置说明 ${i}`, seqNum: 1 });
+    }
+    const sem = [{ sessionId: 'sem00000000000001', score: 0.6 }];
+    const hits = searchSessions(db, { project: PID, query: '邮件 SMTP', limit: 10, semanticHits: sem });
+    expect(hits).toHaveLength(10);
+    expect(hits[5].sessionId).toBe('sem00000000000001'); // 修复前：排在第 32 位，被 limit 截掉
+    expect(hits[5].viaSemantic).toBe(true);
+    expect(hits.slice(0, 5).every((h) => h.viaSemantic !== true)).toBe(true);
+    expect(hits.slice(6).every((h) => h.viaSemantic !== true)).toBe(true);
+    // 字面命中本身也是语义命中（A）：它在字面前一半里 → 保持原位、不带语义标记
+    const hits2 = searchSessions(db, { project: PID, query: '邮件 SMTP', limit: 6, semanticHits: [{ sessionId: 'part0000000000001', score: 0.9 }] });
+    const aIdx = hits2.findIndex((h) => h.sessionId === 'part0000000000001');
+    expect(aIdx).toBeGreaterThanOrEqual(0);
+    expect(aIdx).toBeLessThan(3);
+    expect(hits2[aIdx].viaSemantic).not.toBe(true);
+    // 字面命中排在后一半、但同时是语义命中：被提前进语义名额并标 viaSemantic（复用字面 snippet）
+    const last = `full${String(29).padStart(12, '0')}`;
+    const hits3 = searchSessions(db, { project: PID, query: '邮件 SMTP', limit: 6, semanticHits: [{ sessionId: last, score: 0.9 }] });
+    const lIdx = hits3.findIndex((h) => h.sessionId === last);
+    expect(lIdx).toBeGreaterThanOrEqual(3);
+    expect(hits3[lIdx].viaSemantic).toBe(true);
+    expect(hits3[lIdx].snippet).toContain('SMTP');
+    db.close();
   });
 });
 
