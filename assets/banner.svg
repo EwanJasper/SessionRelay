@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="282" viewBox="0 0 1200 282">
+<defs><linearGradient id="sky" x2="1" y2="1"><stop stop-color="#84fbf7"/><stop offset="1" stop-color="#338bff"/></linearGradient><linearGradient id="iris" x2="1" y2="1"><stop stop-color="#6375ff"/><stop offset="1" stop-color="#db8aff"/></linearGradient><radialGradient id="blue"><stop stop-color="#1547ae" stop-opacity=".58"/><stop offset="1" stop-color="#1547ae" stop-opacity="0"/></radialGradient><radialGradient id="pink"><stop stop-color="#682fc9" stop-opacity=".58"/><stop offset="1" stop-color="#682fc9" stop-opacity="0"/></radialGradient><pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#92bcff" opacity=".20"/></pattern>
+<linearGradient id="wave"><stop stop-color="#52cfff" stop-opacity="0"/><stop offset=".33" stop-color="#59edff"/><stop offset=".7" stop-color="#8e86ff"/><stop offset="1" stop-color="#df94ff"/></linearGradient>
+<clipPath id="edge"><rect width="1200" height="282" rx="22"/></clipPath></defs>
+<g clip-path="url(#edge)"><rect width="1200" height="282" fill="#080e23"/><ellipse cx="900" cy="200" rx="360" ry="265" fill="url(#blue)"/><ellipse cx="1178" cy="40" rx="296" ry="245" fill="url(#pink)"/><rect x="658" width="550" height="282" fill="url(#dots)"/><path d="M676 32 C795 -76 824 338 966 142 S1112 -106 1250 -9" stroke="url(#wave)" stroke-width="1.6" opacity="0.32" fill="none"/>
+<path d="M676 36 C795 -70 824 332 966 142 S1112 -97 1250 -1" stroke="url(#wave)" stroke-width="1.6" opacity="0.35" fill="none"/>
+<path d="M676 40 C795 -64 824 326 966 142 S1112 -88 1250 7" stroke="url(#wave)" stroke-width="1.6" opacity="0.39" fill="none"/>
+<path d="M676 44 C795 -58 824 320 966 142 S1112 -79 1250 15" stroke="url(#wave)" stroke-width="1.6" opacity="0.42" fill="none"/>
+<path d="M676 48 C795 -52 824 314 966 142 S1112 -70 1250 23" stroke="url(#wave)" stroke-width="1.6" opacity="0.45" fill="none"/>
+<path d="M676 52 C795 -46 824 308 966 142 S1112 -61 1250 31" stroke="url(#wave)" stroke-width="1.6" opacity="0.48" fill="none"/>
+<path d="M676 56 C795 -40 824 302 966 142 S1112 -52 1250 39" stroke="url(#wave)" stroke-width="1.6" opacity="0.51" fill="none"/>
+<path d="M676 60 C795 -34 824 296 966 142 S1112 -43 1250 47" stroke="url(#wave)" stroke-width="1.6" opacity="0.54" fill="none"/>
+<path d="M676 64 C795 -28 824 290 966 142 S1112 -34 1250 55" stroke="url(#wave)" stroke-width="1.6" opacity="0.57" fill="none"/>
+<path d="M676 68 C795 -22 824 284 966 142 S1112 -25 1250 63" stroke="url(#wave)" stroke-width="1.6" opacity="0.60" fill="none"/>
+<path d="M676 72 C795 -16 824 278 966 142 S1112 -16 1250 71" stroke="url(#wave)" stroke-width="1.6" opacity="0.63" fill="none"/>
+<path d="M676 76 C795 -10 824 272 966 142 S1112 -7 1250 79" stroke="url(#wave)" stroke-width="1.6" opacity="0.66" fill="none"/>
+<path d="M676 80 C795 -4 824 266 966 142 S1112 2 1250 87" stroke="url(#wave)" stroke-width="1.6" opacity="0.70" fill="none"/>
+<path d="M676 84 C795 2 824 260 966 142 S1112 11 1250 95" stroke="url(#wave)" stroke-width="1.6" opacity="0.73" fill="none"/>
+<path d="M676 88 C795 8 824 254 966 142 S1112 20 1250 103" stroke="url(#wave)" stroke-width="1.6" opacity="0.76" fill="none"/>
+<path d="M676 92 C795 14 824 248 966 142 S1112 29 1250 111" stroke="url(#wave)" stroke-width="1.6" opacity="0.79" fill="none"/>
+<path d="M676 96 C795 20 824 242 966 142 S1112 38 1250 119" stroke="url(#wave)" stroke-width="1.6" opacity="0.82" fill="none"/>
+<path d="M676 100 C795 26 824 236 966 142 S1112 47 1250 127" stroke="url(#wave)" stroke-width="1.6" opacity="0.79" fill="none"/>
+<path d="M676 104 C795 32 824 230 966 142 S1112 56 1250 135" stroke="url(#wave)" stroke-width="1.6" opacity="0.76" fill="none"/>
+<path d="M676 108 C795 38 824 224 966 142 S1112 65 1250 143" stroke="url(#wave)" stroke-width="1.6" opacity="0.73" fill="none"/>
+<path d="M676 112 C795 44 824 218 966 142 S1112 74 1250 151" stroke="url(#wave)" stroke-width="1.6" opacity="0.70" fill="none"/>
+<path d="M676 116 C795 50 824 212 966 142 S1112 83 1250 159" stroke="url(#wave)" stroke-width="1.6" opacity="0.66" fill="none"/>
+<path d="M676 120 C795 56 824 206 966 142 S1112 92 1250 167" stroke="url(#wave)" stroke-width="1.6" opacity="0.63" fill="none"/>
+<path d="M676 124 C795 62 824 200 966 142 S1112 101 1250 175" stroke="url(#wave)" stroke-width="1.6" opacity="0.60" fill="none"/>
+<path d="M676 128 C795 68 824 194 966 142 S1112 110 1250 183" stroke="url(#wave)" stroke-width="1.6" opacity="0.57" fill="none"/>
+<path d="M676 132 C795 74 824 188 966 142 S1112 119 1250 191" stroke="url(#wave)" stroke-width="1.6" opacity="0.54" fill="none"/>
+<path d="M676 136 C795 80 824 182 966 142 S1112 128 1250 199" stroke="url(#wave)" stroke-width="1.6" opacity="0.51" fill="none"/>
+<path d="M676 140 C795 86 824 176 966 142 S1112 137 1250 207" stroke="url(#wave)" stroke-width="1.6" opacity="0.48" fill="none"/>
+<path d="M676 144 C795 92 824 170 966 142 S1112 146 1250 215" stroke="url(#wave)" stroke-width="1.6" opacity="0.45" fill="none"/>
+<path d="M676 148 C795 98 824 164 966 142 S1112 155 1250 223" stroke="url(#wave)" stroke-width="1.6" opacity="0.42" fill="none"/>
+<path d="M676 152 C795 104 824 158 966 142 S1112 164 1250 231" stroke="url(#wave)" stroke-width="1.6" opacity="0.39" fill="none"/>
+<path d="M676 156 C795 110 824 152 966 142 S1112 173 1250 239" stroke="url(#wave)" stroke-width="1.6" opacity="0.35" fill="none"/>
+<path d="M676 160 C795 116 824 146 966 142 S1112 182 1250 247" stroke="url(#wave)" stroke-width="1.6" opacity="0.32" fill="none"/>
+<circle cx="966" cy="142" r="17" fill="#a78aff" opacity=".2"/><circle cx="966" cy="142" r="8" stroke="#a78aff" stroke-width="3" fill="white"/><circle cx="824" cy="137" r="17" fill="#52ddff" opacity=".2"/><circle cx="824" cy="137" r="8" stroke="#52ddff" stroke-width="3" fill="white"/><circle cx="1100" cy="66" r="17" fill="#c18aff" opacity=".2"/><circle cx="1100" cy="66" r="8" stroke="#c18aff" stroke-width="3" fill="white"/><g transform="translate(44 56) scale(1.08)"><g fill="none" stroke-width="15" stroke-linecap="round" stroke-linejoin="round">
+<path stroke="url(#sky)" d="M91 23H48C14 23 12 64 45 64H51"/>
+<path stroke="url(#iris)" d="M37 105H80C114 105 116 64 83 64H77"/>
+<path stroke="url(#sky)" d="M81 12l12 11-12 11"/>
+<path stroke="url(#iris)" d="M47 94l-12 11 12 11"/>
+</g>
+<circle cx="64" cy="64" r="8" fill="#ebf9ff"/></g><text x="204" y="152" font-family="Segoe UI,Arial,Microsoft YaHei,sans-serif" font-size="83" font-weight="700" fill="#f4f7ff" letter-spacing="-3">SessionRelay</text><text x="72" y="219" font-family="Segoe UI,Arial,Microsoft YaHei,sans-serif" font-size="28" font-weight="400" fill="#bdcff5" letter-spacing="0">One project. Multiple agents. Shared memory.</text></g>
+</svg>
