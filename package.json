@@ -1,8 +1,14 @@
 {
   "name": "@ewanjasper/sessionrelay",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "SessionRelay — a local-first, session-level memory layer for AI coding agents that belongs to your project, not to any vendor (cross-agent memory / Chinese+semantic search / MCP / HOP handoff protocol)",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/EwanJasper/SessionRelay.git"
+  },
+  "homepage": "https://github.com/EwanJasper/SessionRelay#readme",
+  "bugs": "https://github.com/EwanJasper/SessionRelay/issues",
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -46,6 +52,8 @@
   },
   "files": [
     "dist",
+    "docs/codex.md",
+    "ROADMAP.md",
     "docs/user-guide.md",
     "docs/import-export-guide.md",
     "docs/adapters/README.md",
@@ -58,6 +66,7 @@
   "keywords": [
     "mcp",
     "mcp-server",
+    "codex",
     "claude-code",
     "zcode",
     "session-memory",

@@ -17,7 +17,7 @@ English | [简体中文](./README.zh-CN.md)
 
 You spent three days settling an architecture with your AI. That shouldn't vanish when the window closes. It belongs to the project — and to whoever picks it up next.
 
-> 📖 中文文档：[README.md](./README.md)
+[Codex setup and a real debugging example](docs/codex.md) · [Roadmap](ROADMAP.md) · [Share feedback](https://github.com/EwanJasper/SessionRelay/issues/5)
 
 ## 60-second demo
 
@@ -376,7 +376,7 @@ Full interface and more capabilities (watchRoots / healthCheck / detectCompactio
 
 ## Quality & verification
 
-- **260 tests** (unit / integration / MCP stdio real-handshake contract / serve root resolution / live daemon-service install / UI security matrix / end-to-end), one `npm test`
+- **350 tests** (unit / integration / MCP stdio real-handshake contract / serve root resolution / live daemon-service install / UI security matrix / end-to-end), one `npm test`
 - **CI green across 3 platforms × Node 22/24** (typecheck + test + build + dist smoke)
 - TypeScript strict, `npm run typecheck` clean
 - Real-machine acceptance at every phase (including the product recording its own birth)
@@ -391,9 +391,9 @@ Full interface and more capabilities (watchRoots / healthCheck / detectCompactio
 - Trae is partial only: user prompts are readable, assistant replies are end-to-end encrypted (use `save_note` to record conclusions)
 - DSH / Cursor and other tools are on the roadmap ([custom adapters](docs/adapters/README.md) work today)
 
-## Roadmap (Phase 4)
+## Roadmap and downstream projects
 
-`--ai` summary/extraction enhancement · session identity (branch/PID) and auto-attach · `suggest_related_sessions` (now cheap: session vectors from semantic search already encode topic similarity) · official DSH / Cursor adapters · macOS/Linux daemon service registration · third-party adoption of the HOP protocol
+Our [roadmap](ROADMAP.md) covers decision accuracy, project isolation and HOP compatibility. For DSH integrations, see the [independently maintained fork](https://github.com/rui08984-dot/SessionRelay). Its [Windows and capture fixes](https://github.com/EwanJasper/SessionRelay/pull/3) helped shape v0.6.0.
 
 ## Documentation
 

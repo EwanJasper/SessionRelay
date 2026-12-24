@@ -3,7 +3,12 @@
 所有显著变更将记录在此文件中。
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.7.0] - 2026-12-24
+
+### 升级提示
+- [Codex 接入指南](docs/codex.md) 提供跨会话验证步骤。更新后重启采集进程并重连 MCP 客户端。
+- 旧库先做 SQLite 一致性备份，再执行 `srelay reextract --all` 清理旧索引并重算元数据。已启用语义检索时可加 `--vectors`。
+- 注册表推断项目或跨项目切换后，`save_note` 需要显式指定绝对路径 `project`。笔记和目标审计信息在同一事务内写入。
 
 ### 新增
 - **进场记忆提示 `srelay hook-context`（design-recall §10）**：ZCode `UserPromptSubmit` / `SessionStart` hook。从用户消息里抽通用实体（任意域名 / 工单号 / 提交号 / 文件路径，无固定名单），本地查库后把记忆**指针**（标题 + 会话 id + 命中原因 + 行为引导，绝不含凭据本体）以 `additionalContext` 注入对话——AI 不用等人说"查查记忆"，丢个链接进来当年固化过的访问方法自动浮现；`--event session-start` 输出开场简报（最近在做 / 最近结论 / 未决数）。非接入项目或任何失败一律静默 exit 0。实测单次 108-143ms
@@ -21,8 +26,10 @@
   - 开场简报与进场指针**带日期**（`12-06(3天前)`，跨年带年份），"…"只在真被截断时出现；≥ 7 天的**状态类记录**（未合并 / 不建 PR / 待审核 / 进行中…）标 ⚠，并提示"以仓库与系统现状为准，确认已变的用 `save_note(supersedes=旧条 id)` 更新"。开场简报的未决数改为"近 14 天"
 
 ### 修复
+- MCP、CLI 与网页按实际序号读取消息，支持从 0 开始和中间跳号。网页按记录数分页。
+- 已识别的 Hook 与审批历史保留原文，退出全文索引。上下文压缩摘要仍可搜索，提取问题与决策时跳过。过滤引用、围栏代码和部分条件建议。开场摘要减少子代理重复项。
 - **`full` 模式丢掉调用参数**：`scope.json` 为 full 时本次调用的 `since/until/source/tag/file/topic` 被静默丢弃。现在 full 只解除环境预设（30 天窗、scope.json 谓词），调用参数始终生效（方针 §6.4 已澄清）
-- **系统注入混在"用户说的话"里**：ZCode 把 TodoWrite 提醒（12k 条）、工具入参回显（每条 ~8KB）、AGENTS.md 转储、git 状态快照、环境信息等十几种系统消息存成 user 角色。新增 `isInjectedMessage`（只认已知开头，24 种），提取、语义向量输入、`get_session_detail` 默认、git 桥统一跳过；存储与全文索引不动
+- **系统注入混在"用户说的话"里**：ZCode 把 TodoWrite 提醒（12k 条）、工具入参回显（每条 ~8KB）、AGENTS.md 转储、git 状态快照、环境信息等十几种系统消息存成 user 角色。新增 `isInjectedMessage`（按已知开头识别），提取、语义向量输入、`get_session_detail` 默认、git 桥统一跳过；原文保留，可用 `include_injected: true` 查看
 - **`files_mentioned` 靠猜且取前 20 个就停**：路径正则收紧为必须以已知扩展名结尾（`/Android`、`/fail` 这类斜杠碎片此前占一半），路径段放行中文，全收集后按出现次数排序、上限 60，过滤 node_modules / agent 工具自己的目录。实测碎片 2522 → 2
 - **语义融合位次**：此前语义命中一律排在字面命中之后，大库的字面命中总能填满 limit——换说法的查询里根因笔记（余弦 0.6+）一条都看不到。改为：兜底模式字面全命中 → 语义 → 弱字面；非兜底语义保底占一半名额。字面全命中永远最前不变
 - **语义模型在打包产物下报"不可用"**：transformers.js 的 CJS 入口只导出 `default`，`getPipeline` 现在两种入口都认；语义向量输入先跳过注入消息
@@ -33,8 +40,7 @@
 - **未决问题在 MCP 与 hook 里只增不减**：未决从不自动关闭（实测一个项目 618 条问题、158 条挂着未决），CLI 早就按 14 天淡出，`get_unresolved` 与开场简报没有同一口径。淡出口径收进 `listUnresolved`（默认 14 天；`get_unresolved` 新增 `max_age_days`，传 0 不限）；按提问时间倒序取最近 N 条——此前按会话创建时间排，长活会话里今天刚问的问题排在最后被截掉
 
 ### 测试
-- 套件 260 → 315：新增 `scope/assemble`、`lineage`、`migration-v6`、`injected`、`session-files`、`git-bridge`（临时 git 仓库）、`writeTx`；契约测试补 full 模式筛选与注入跳过；语义测试补融合位次三条与缓存目录隔离（`SRELAY_SEMANTIC_CACHE_DIR`）
-- 记忆过期修复 +18（341 通过 / 4 跳过）：新增 `supersede`（取代关系全链路 + 决策列口径）、`extract` 守卫与最新 N 条、`confirm` 未决淡出、hook 简报与指针（集成 + 单元）；MCP 契约补 `supersedes` / `include_superseded` / `max_age_days`
+- 本版包含 350 个测试，覆盖 MCP 握手、项目切换、稀疏序号分页、记忆取代、Git 关联、系统注入过滤和历史索引清理。
 
 ## [0.6.0] - 2026-10-26
 

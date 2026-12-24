@@ -52,7 +52,7 @@
 - 不带标签的（把 36k 条 user 消息按开头聚合，看哪些在几十上百个会话里原样重复）：`Called the X tool with the following input:`（工具入参回显）、`Result of calling the X tool:`、`The user hasn't heard from you in a while`、`Available agent types`、`You are powered by the model named`、`# Environment …`、`Codebase and user instructions are shown below.`（AGENTS.md 转储）、`As you answer the user's questions, you can use the following context:`（含 git 状态快照）、fork 标记、plan 文件提醒、指令重读提醒、`Today's date is YYYY-MM-DD.`（整条只有这一句才算）。
 - **故意不列入**：`This session is being continued from a previous conversation`——上下文压缩摘要是会话自己的记忆。
 
-生效面：元数据提取（topics / decisions / files）、语义向量输入、`get_session_detail` 默认（`include_injected:true` 看原件）、git 桥的"提交号在对话里出现过"。**存储与全文索引不动**（原件可回跳）。
+生效面：元数据提取（topics / decisions / files）、语义向量输入、`get_session_detail` 默认（`include_injected:true` 看原件）、git 桥的"提交号在对话里出现过"。原文保留。v0.7.0 起，已识别的注入消息不进入全文索引，旧库运行 `srelay reextract --all` 后生效。压缩摘要仍可检索，提取决策和问题时跳过。
 
 ### 3.4 语义融合位次（P4）
 

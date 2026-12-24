@@ -18,6 +18,8 @@
 
 你和 AI 聊了 3 天的方案，不应该随关窗消失。它属于项目，属于下一个接手的人。
 
+[Codex 接入与排查实例](docs/codex.md#中文操作步骤) · [路线图](ROADMAP.md) · [提交反馈](https://github.com/EwanJasper/SessionRelay/issues/5)
+
 ## 60 秒演示
 
 ![会话接力 SessionRelay 演示](assets/demo-zh.gif)
@@ -431,7 +433,7 @@ module.exports = {
 
 ## 质量与验证
 
-- **260 个测试**（单元 / 集成 / MCP stdio 真握手契约 / serve 根解析 / 守护服务真装 / UI 安全矩阵 / 端到端），`npm test` 一键
+- **350 个测试**（单元 / 集成 / MCP stdio 真握手契约 / serve 根解析 / 守护服务真装 / UI 安全矩阵 / 端到端），`npm test` 一键
 - **CI 三平台 × Node 22/24 常绿**（typecheck + test + build + dist 冒烟）
 - TypeScript strict，`npm run typecheck` 零错误
 - 每阶段实机验收（含用产品自身记录了自身的诞生过程）
@@ -446,9 +448,9 @@ module.exports = {
 - 目录改名/搬迁的历史会话不被自动发现（用交接包迁移）
 - DSH / Cursor 等其他工具在路线图（当前可用[自定义适配器](docs/adapters/README.md)先行接入）
 
-## 路线图（Phase 4）
+## 路线图与下游项目
 
-`--ai` 摘要与提取增强 · 会话身份（branch/PID）与自动关联 · DSH / Cursor 官方适配 · HOP 协议第三方推广
+[路线图](ROADMAP.md) 介绍决策准确性、项目隔离与 HOP 兼容性验证计划。DSH 用户可查看[独立维护的下游分支](https://github.com/rui08984-dot/SessionRelay)。v0.6.0 已纳入其 [PR #3](https://github.com/EwanJasper/SessionRelay/pull/3) 的首批 Windows 与采集修复。
 
 ## 文档
 
