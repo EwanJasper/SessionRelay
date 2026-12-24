@@ -209,20 +209,34 @@ describe('git 桥 · 超时保护', () => {
     expect(gitFailureReason({ killed: true, signal: 'SIGTERM' })).toContain('超时');
     expect(gitFailureReason({ code: 'ENOENT' })).toContain('PATH');
     expect(gitFailureReason(new Error('fatal: bad revision\nline2'))).toBe('git 调用失败：fatal: bad revision');
-    // 把超时压到 1ms：每次 git 调用都被杀掉，整个调用仍然在秒级内正常返回
+    // 真 git 在快速机器上可能不到 1ms 就结束。固定仓库探测结果，只让 log 走真实的慢子进程。
     const prev = process.env.SRELAY_GIT_TIMEOUT_MS;
-    process.env.SRELAY_GIT_TIMEOUT_MS = '1';
+    const db = createDb();
+    process.env.SRELAY_GIT_TIMEOUT_MS = '500';
     vi.resetModules();
+    vi.doMock('node:child_process', async (importOriginal) => {
+      const native = await importOriginal<typeof import('node:child_process')>();
+      return {
+        ...native,
+        execFile(file: string, args: string[], options: import('node:child_process').ExecFileOptionsWithStringEncoding,
+          callback: (error: Error | null, stdout: string) => void) {
+          if (file === 'git' && args[0] === 'rev-parse') return callback(null, REPO);
+          if (file === 'git' && args.includes('log')) {
+            return native.execFile(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], options, callback);
+          }
+          return native.execFile(file, args, options, callback);
+        },
+      };
+    });
     try {
       const mod = await import('../../src/core/git/bridge.js');
-      const db = createDb();
       const t0 = Date.now();
       const r = await mod.sessionCommits(db, REPO, S1);
-      expect(r.available).toBe(false);
-      if (!r.available) expect(r.reason).toMatch(/超时|不可用/);
+      expect(r).toMatchObject({ available: false, reason: 'git 超时（0.5s）' });
       expect(Date.now() - t0).toBeLessThan(10_000);
-      db.close();
     } finally {
+      db.close();
+      vi.doUnmock('node:child_process');
       if (prev === undefined) delete process.env.SRELAY_GIT_TIMEOUT_MS; else process.env.SRELAY_GIT_TIMEOUT_MS = prev;
       vi.resetModules();
     }
